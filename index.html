@@ -431,6 +431,32 @@
     </div>
   </div>
 
+  <!-- Situation -->
+  <div class="card p-4">
+    <h2 class="font-semibold mb-1"><span class="text-blue-400">F2.</span> Situation og forslag</h2>
+    <p class="text-xs text-slate-400 mb-3">Siden finder det selv i teksten, hvis det står der. Ret det, hvis det er forkert. Forslagene under konklusionen bygger på disse svar og på tallene i beregningen.</p>
+    <div class="flex flex-wrap gap-4 items-end">
+      <div><div class="text-xs text-slate-400 mb-1">Hvad er forsendelsen?</div>
+        <select id="sitFormaal" class="text-sm">
+          <option value="">ikke oplyst</option><option value="fast">Fast rute (gentages)</option><option value="hast">Hastesending</option>
+          <option value="proeve">Prøveforsendelse</option><option value="engang">Engangsforsendelse</option>
+        </select></div>
+      <div><div class="text-xs text-slate-400 mb-1">Gange pr. år</div><input id="sitPrAar" class="num w-20" value="0"></div>
+      <div><div class="text-xs text-slate-400 mb-1">Kunden</div>
+        <select id="sitKunde" class="text-sm"><option value="">ikke oplyst</option><option value="normal">Almindelig</option><option value="vigtig">Vigtig kunde</option></select></div>
+      <label class="flex items-center gap-2 text-sm"><input type="checkbox" id="sitSkroebelig" class="accent-blue-500"> Skrøbeligt gods / kan ikke stables</label>
+      <label class="flex items-center gap-2 text-sm"><input type="checkbox" id="sitBod" class="accent-blue-500"> Bod eller fast frist ved forsinkelse</label>
+    </div>
+    <div class="flex flex-wrap gap-4 items-end mt-3">
+      <div><div class="text-xs text-slate-400 mb-1">Antal enheder (fx stole)</div><input id="enhAntal" class="num w-24" value="0"></div>
+      <div><div class="text-xs text-slate-400 mb-1">Indkøbspris pr. enhed (DKK)</div><input id="enhIndkoeb" class="num w-28" value="0"></div>
+      <div><div class="text-xs text-slate-400 mb-1">Salgspris pr. enhed (DKK)</div><input id="enhSalg" class="num w-28" value="0"></div>
+      <div><div class="text-xs text-slate-400 mb-1">SDR-kurs (kr.)</div><input id="sdrKurs" class="num w-20" value="9,25"></div>
+      <div><div class="text-xs text-slate-400 mb-1">Trailerens længde (ladmeter)</div><input id="ladLaengde" class="num w-20" value="13,6"></div>
+    </div>
+    <div class="text-[11px] text-slate-500 mt-2">SDR-kursen 9,25 er en standardkurs til undervisningsbrug, ikke en dagskurs. Slå den aktuelle kurs op, hvis den skal bruges i en rigtig sag.</div>
+  </div>
+
   <!-- 6. Kurser -->
   <div class="card p-4">
     <h2 class="font-semibold mb-1"><span class="text-blue-400">G.</span> Valutakurser</h2>
@@ -912,7 +938,10 @@ function tomState() {
     incoterm: '', incotermSted: '', incotermVersion: '',
     transportTid: 0, frekvens: 0, paalidelighed: 3, afstand: 0, co2Faktor: 500, rente: 8,
     valutaer: [{ kode: 'USD', kurs: 6 }, { kode: 'EUR', kurs: 7.45 }],
-    kontekst: null, vurdering: null
+    kontekst: null, vurdering: null,
+    // situationen bag forsendelsen. Bruges til forslag. Tom = ikke oplyst.
+    sitFormaal: '', sitPrAar: 0, sitKunde: '', sitSkroebelig: false, sitBod: false,
+    enhAntal: 0, enhIndkoeb: 0, enhSalg: 0, sdrKurs: 9.25, ladLaengde: 13.6
   };
 }
 
@@ -2592,6 +2621,161 @@ function konklusionNoter(r) {
   return n;
 }
 
+// ============================================================
+//  Forslag. Faste regler, ingen AI. Hvert forslag siger hvad, hvorfor
+//  (med tallene) og hvilken regel der er brugt, så det kan efterprøves.
+// ============================================================
+const ANSVAR_SDR = { vejEU: { kg: 8.33, lov: 'CMR' }, vejDK: { kg: 8.33, lov: 'CMR-loven / NSAB' }, luft: { kg: 26, lov: 'Montreal-konventionen' },
+  bane: { kg: 17, lov: 'CIM/COTIF' }, soe: { kg: 2, kolli: 666.67, lov: 'Hague-Visby / søloven' } };
+
+function erOmlastet(x) {
+  const t = String((x && x.prosa) || '');
+  if (/omlastes\s+ikke|ingen\s+omlastning|uden\s+omlastning|not\s+trans-?shipped|no\s+trans-?shipment/i.test(t)) return 'nej';
+  if (/omlast|omlad|trans-?ship/i.test(t)) return 'ja';
+  return '';
+}
+
+function lavForslag(arr) {
+  const F = [];
+  const gemt = state;
+  const L = arr.map(x => { state = JSON.parse(JSON.stringify(x.state)); const r = beregn(); return { x: x, s: state, r: r, navn: x.navn || state.caseNavn || 'Beregningen' }; });
+  state = gemt;
+  if (!L.length) return F;
+  const s0 = L[0].s;
+  const kort = n => String(n).replace(/^Mulighed \d+:\s*/, '').slice(0, 60);
+  const navnAf = y => kort((y.x.beskrivelse && /^Tilbud|^Option|^Mulighed/i.test(y.x.beskrivelse)) ? y.x.beskrivelse : y.navn);
+  const prAar = num(s0.sitPrAar);
+  const billigst = L.reduce((a, b) => b.r.total < a.r.total ? b : a);
+  const virk = (s0.virksomhed || '').trim();
+
+  // 1. gulvpladsen styrer prisen
+  L.filter(y => y.r.styrende === 'ladmeteret').forEach(y => {
+    const alt = L.filter(z => z !== y && (z.s.fragtType === 'ldm' || (z.s.fragtType === 'fast' && /^vej/.test(z.s.mode))) && z.r.total < y.r.total)
+      .sort((a, b) => a.r.total - b.r.total)[0];
+    const fordi = 'godset vejer kun ' + fmtKg(y.r.faktiskVaegt) + ' kg, men fylder ' + fmt(y.r.ladmeter, 1) + ' ladmeter, fordi det ikke kan stables. Ved ' +
+      navnAf(y) + ' regnes det som ' + fmtKg(y.r.ldmVaegt) + ' kg';
+    if (alt) {
+      const spar = y.r.total - alt.r.total;
+      F.push({ titel: 'Overvej ' + navnAf(alt) + ' i stedet for ' + navnAf(y),
+        tekst: 'Fordi ' + fordi + '. Med ' + navnAf(alt) + ' betaler I for gulvpladsen direkte, så sparer I ' + fmt(spar) + ' DKK pr. forsendelse' +
+          (prAar > 1 ? ', svarende til ca. ' + fmt(spar * prAar, 0) + ' DKK om året ved ' + prAar + ' forsendelser' : '') + '.',
+        regel: 'Fragtberegningsvægten er den højeste af faktisk vægt, volumenvægt og ladmetervægt. Når ladmetervægten er størst, er en pris pr. ladmeter eller en hel trailer ofte billigere end stykgods.' });
+    } else {
+      F.push({ titel: 'Bed om et tilbud på partigods eller en hel trailer',
+        tekst: 'Fordi ' + fordi + '. Stykgods betaler sig bedst for små, tunge og stabelbare forsendelser.',
+        regel: 'Ladmetervægten styrer fragtberegningsvægten (højeste af de tre).' });
+    }
+  });
+
+  // 2. ledig plads i en hel trailer
+  L.filter(y => y.s.fragtType === 'fast' && /^vej/.test(y.s.mode) && y.r.ladmeter > 0).forEach(y => {
+    const lng = num(y.s.ladLaengde) > 0 ? num(y.s.ladLaengde) : 13.6;
+    const ledig = lng - y.r.ladmeter;
+    if (ledig >= 1) {
+      F.push({ titel: 'Udnyt den ledige plads i ' + navnAf(y),
+        tekst: 'Traileren er kun fyldt ' + fmt(y.r.ladmeter / lng * 100, 0) + ' %. Der er ' + fmt(ledig, 1) + ' ladmeter ledigt, og I betaler for hele traileren. ' +
+          'Fyld den med andet gods til samme område, fx andre ordrer eller returvarer, så falder prisen pr. kolli. Hver ekstra kolli på den tur koster næsten ingenting.',
+        regel: 'Ved en fast pris pr. tur er den ekstra omkostning ved mere gods tæt på 0, så længe der er plads (' + fmt(lng, 1) + ' ladmeter).' });
+    }
+  });
+
+  // 3. skrøbeligt gods og omlastning
+  if (L.some(y => y.s.sitSkroebelig)) {
+    const med = L.filter(y => erOmlastet(y.x) === 'ja'), uden = L.filter(y => erOmlastet(y.x) === 'nej');
+    if (med.length && uden.length) {
+      const u = uden.reduce((a, b) => b.r.total < a.r.total ? b : a);
+      med.forEach(y => {
+        const diff = u.r.total - y.r.total;
+        F.push({ titel: 'Vælg en løsning uden omlastning til skrøbeligt gods',
+          tekst: navnAf(y) + ' læsses om undervejs, mens ' + navnAf(u) + ' kører direkte. Godset er skrøbeligt eller kan ikke stables, og hver omlastning giver risiko for skader. ' +
+            (diff <= 0 ? navnAf(u) + ' er oven i købet ' + fmt(-diff) + ' DKK billigere.' : navnAf(u) + ' koster ' + fmt(diff) + ' DKK mere pr. forsendelse. Det skal holdes op mod prisen på én skadet sofa og en utilfreds kunde.'),
+          regel: 'Skrøbeligt gods + omlastning = højere skadesrisiko. Sammenlign merprisen med værdien af det gods, der kan blive skadet.' });
+      });
+    }
+  }
+
+  // 4. kan transporten betale sig?
+  L.forEach(y => {
+    const n = num(y.s.enhAntal), ind = num(y.s.enhIndkoeb), salg = num(y.s.enhSalg);
+    if (!(n > 0 && salg > 0 && y.r.total > 0)) return;
+    const db = salg - ind, prStk = y.r.total / n, rest = db - prStk;
+    F.push({ titel: rest > 0 ? 'Transporten betaler sig' : 'Transporten betaler sig ikke på denne ordre alene',
+      tekst: 'Fragten for ' + navnAf(y) + ' er ' + fmt(prStk) + ' DKK pr. enhed. Hver enhed giver et dækningsbidrag på ' + fmt(db) + ' DKK (salg ' + fmt(salg) + ' minus indkøb ' + fmt(ind) + '). ' +
+        (rest > 0 ? 'Der er ' + fmt(rest) + ' DKK tilbage pr. enhed, i alt ' + fmt(rest * n, 0) + ' DKK. Det er altså bedre at betale fragten end at miste salget.'
+          : 'Der mangler ' + fmt(-rest) + ' DKK pr. enhed. Det kan kun forsvares, hvis kunden eller anmeldelserne er vigtigere end ordren.'),
+      regel: 'Dækningsbidrag pr. enhed (salgspris minus indkøbspris) sammenlignet med fragt pr. enhed (samlet fragt ÷ antal enheder).' });
+  });
+
+  // 5. forsikring mod ansvarsgrænsen
+  L.forEach(y => {
+    const vv = num(y.s.vareVaerdi) * Math.max(1, num(y.s.antalForsendelser));
+    const a = ANSVAR_SDR[y.s.mode];
+    if (!a || !(vv > 0) || !(y.r.faktiskVaegt > 0)) return;
+    const kurs = num(y.s.sdrKurs) > 0 ? num(y.s.sdrKurs) : 9.25;
+    let sdr = a.kg * y.r.faktiskVaegt * y.r.antal, forkl = fmt(a.kg, 2) + ' SDR/kg × ' + fmtKg(y.r.faktiskVaegt * y.r.antal) + ' kg';
+    if (a.kolli && y.r.antalKolli > 0 && a.kolli * y.r.antalKolli * y.r.antal > sdr) { sdr = a.kolli * y.r.antalKolli * y.r.antal; forkl = fmt(a.kolli, 2) + ' SDR/kolli × ' + fmt(y.r.antalKolli * y.r.antal, 0) + ' kolli'; }
+    const ansvar = sdr * kurs;
+    const harForsikring = y.s.linjer.some(l => l.aktiv && /forsikr|insurance/i.test(l.navn));
+    if (vv <= ansvar && harForsikring) {
+      const praemie = y.r.poster.filter(pp => /forsikr|insurance/i.test(pp.navn)).reduce((a2, pp) => a2 + pp.dkk, 0);
+      F.push({ titel: 'Overvej om forsikringen er nødvendig',
+        tekst: 'Transportøren hæfter efter ' + a.lov + ' for op til ca. ' + fmt(ansvar, 0) + ' DKK (' + forkl + ' × ' + fmt(kurs, 2) + ' kr.), og godset er værd ' + fmt(vv, 0) + ' DKK. ' +
+          'Forsikringen koster ' + fmt(praemie) + ' DKK. Den kan stadig være værd at tage, fordi transportøren kun betaler, når transportøren er ansvarlig, og fordi en sag kan tage lang tid. Men den er ikke nødvendig for at dække selve værdien.',
+        regel: 'Er godset mindre værd end transportørens ansvarsgrænse, dækker ansvaret allerede værdien, når transportøren er ansvarlig.' });
+    }
+    if (vv > ansvar) {
+      F.push({ titel: harForsikring ? 'Tag transportforsikringen med' : 'Tegn transportforsikring',
+        tekst: 'Går godset tabt med ' + navnAf(y) + ', hæfter transportøren efter ' + a.lov + ' kun for ca. ' + fmt(ansvar, 0) + ' DKK (' + forkl + ' × ' + fmt(kurs, 2) + ' kr.). ' +
+          'Godset er værd ' + fmt(vv, 0) + ' DKK, så ' + fmt(vv - ansvar, 0) + ' DKK er ikke dækket.' + (harForsikring ? ' Forsikringen er allerede med i beregningen.' : ''),
+        regel: 'Transportørens ansvar er begrænset pr. kg (vej 8,33, luft 26, bane 17, sø 2 SDR/kg eller 666,67 SDR/kolli). Er godset mere værd end grænsen, skal ejeren selv forsikre.' });
+    }
+  });
+
+  // 6. formålet
+  if (s0.sitFormaal === 'fast' && L.length > 1) {
+    const dyreste = L.reduce((a, b) => b.r.total > a.r.total ? b : a);
+    const diff = dyreste.r.total - billigst.r.total;
+    F.push({ titel: 'Forhandl en fast aftale for ruten',
+      tekst: 'Forsendelsen gentages' + (prAar > 1 ? ' ' + prAar + ' gange om året' : '') + '. Forskellen mellem den billigste og den dyreste løsning er ' + fmt(diff) + ' DKK pr. gang' +
+        (prAar > 1 ? ', altså ' + fmt(diff * prAar, 0) + ' DKK om året' : '') + '. Med så stor en fast mængde kan ' + (virk || 'virksomheden') + ' forhandle pris, faste afgange og returkørsel.',
+      regel: 'Fast mængde giver forhandlingsstyrke. Årsbeløb = forskel pr. forsendelse × antal pr. år.' });
+  } else if (s0.sitFormaal === 'proeve') {
+    F.push({ titel: 'Bind jer ikke fast endnu',
+      tekst: 'Det er en prøve. Vælg den løsning, der er god nok, og mål skader, leveringstid og pris, før der skrives en længere aftale.',
+      regel: 'Prøve = lær først, forpligt senere.' });
+  } else if (s0.sitFormaal === 'hast') {
+    const hurtig = L.filter(y => num(y.s.transportTid) > 0).sort((a, b) => num(a.s.transportTid) - num(b.s.transportTid))[0];
+    F.push({ titel: 'Tiden vejer tungere end prisen',
+      tekst: 'Det er en hastesending. Den billigste løsning er kun et godt valg, hvis den kommer frem til tiden.' + (hurtig ? ' Hurtigst er ' + navnAf(hurtig) + ' med ' + fmt(num(hurtig.s.transportTid), 0) + ' dage.' : ''),
+      regel: 'Ved hast sammenlignes prisen med prisen ved at komme for sent (annulleringer, bod, tabt kunde).' });
+  }
+
+  // 7. bod eller vigtig kunde: den billigste må ikke være den langsomste
+  if (L.length > 1 && (s0.sitBod || s0.sitKunde === 'vigtig')) {
+    const medTid = L.filter(y => num(y.s.transportTid) > 0);
+    if (medTid.length > 1) {
+      const hurtig = medTid.reduce((a, b) => num(b.s.transportTid) < num(a.s.transportTid) ? b : a);
+      if (hurtig !== billigst && num(billigst.s.transportTid) > num(hurtig.s.transportTid)) {
+        F.push({ titel: 'Overvej den hurtigere løsning',
+          tekst: navnAf(billigst) + ' er billigst, men tager ' + fmt(num(billigst.s.transportTid), 0) + ' dage mod ' + fmt(num(hurtig.s.transportTid), 0) + ' dage med ' + navnAf(hurtig) +
+            '. Merprisen er ' + fmt(hurtig.r.total - billigst.r.total) + ' DKK. ' + (s0.sitBod ? 'Der er en fast frist eller bod ved forsinkelse, så én dags forsinkelse kan koste mere end merprisen.' : 'Kunden er vigtig, så leveringssikkerhed tæller med.'),
+          regel: 'Merpris for hurtigere transport sammenlignes med prisen for forsinkelse (bod, annullering, tabt kunde).' });
+      }
+    }
+  }
+  return F;
+}
+
+function visForslag(F, virk) {
+  if (!F.length) return '';
+  return '<div class="border border-emerald-900 bg-emerald-950/20 rounded-xl p-4 mt-3">' +
+    '<div class="text-sm font-semibold text-emerald-200 mb-1">Forslag' + (virk ? ' til ' + esc(virk) : '') + '</div>' +
+    '<div class="text-[11px] text-slate-400 mb-3">Lavet med faste regler ud fra tallene og situationen på fanen Beregning. Ingen AI. Under hvert forslag står den regel, der er brugt.</div>' +
+    '<ol class="space-y-3 list-decimal pl-5">' + F.map(f =>
+      '<li class="text-sm text-slate-200"><div class="font-medium text-white">' + esc(f.titel) + '</div><div class="mt-0.5">' + esc(f.tekst) + '</div>' +
+      '<div class="text-[11px] text-slate-500 mt-1">Regel: ' + esc(f.regel) + '</div></li>').join('') + '</ol></div>';
+}
+
 function visKonklusion(afsnit, noter, ekstra) {
   const tekst = afsnit.join(String.fromCharCode(10) + String.fromCharCode(10));
   let h = '<div class="border border-[#1e2836] rounded-xl p-4">' +
@@ -2626,9 +2810,11 @@ function tegnKonklusion(arr) {
     const noter = konklusionNoter(r);
     noter.push('Der er kun regnet på én løsning. En konklusion står stærkere, hvis den holdes op mod et alternativ. Lav en beregning mere og tryk Gem som mulighed på begge, så skrives sammenligningen her.');
     const citat = casecitat(samletTekst);
-    const ekstra = citat ? '<div class="border border-[#1e2836] rounded-xl p-3 mt-3"><div class="text-xs text-slate-400 mb-1">Fra casens egen tekst:</div>' +
+    let ekstra = citat ? '<div class="border border-[#1e2836] rounded-xl p-3 mt-3"><div class="text-xs text-slate-400 mb-1">Fra casens egen tekst:</div>' +
       '<div class="text-sm text-slate-300 italic">&laquo;' + esc(citat) + '&raquo;</div></div>' : '';
+    const forslagState = JSON.parse(JSON.stringify(state));
     state = gemtState;
+    ekstra = visForslag(lavForslag([{ navn: navn, state: forslagState, prosa: enkelt ? enkelt.prosa : samletTekst }]), forslagState.virksomhed) + ekstra;
     boks.innerHTML = visKonklusion(afsnit, noter, ekstra);
     return;
   }
@@ -2652,6 +2838,7 @@ function tegnKonklusion(arr) {
       medCitat.map(x => '<div class="mb-2"><div class="text-[11px] text-blue-300">' + esc(kort(x.navn)) + ' &mdash; ' + fmt(x.total) + ' DKK</div>' +
         '<div class="text-sm text-slate-300 italic">&laquo;' + esc(casecitat(x.prosa)) + '&raquo;</div></div>').join('') + '</div>';
   }
+  ekstra = visForslag(lavForslag(arr), (billigst.state && billigst.state.virksomhed) || '') + ekstra;
   boks.innerHTML = visKonklusion(afsnit, noter, ekstra);
 }
 
@@ -2695,6 +2882,12 @@ function fyldFormular() {
   $('#ldmSats').value = s.ldmSats;
   $('#ldmMin').value = s.ldmMin;
   $('#ldmOprund').checked = s.ldmOprund;
+  const sitStd = { sitFormaal: '', sitPrAar: 0, sitKunde: '', sitSkroebelig: false, sitBod: false, enhAntal: 0, enhIndkoeb: 0, enhSalg: 0, sdrKurs: 9.25, ladLaengde: 13.6 };
+  Object.keys(sitStd).forEach(k => { if (s[k] === undefined) s[k] = sitStd[k]; });
+  $('#sitFormaal').value = s.sitFormaal; $('#sitKunde').value = s.sitKunde;
+  $('#sitSkroebelig').checked = !!s.sitSkroebelig; $('#sitBod').checked = !!s.sitBod;
+  $('#sitPrAar').value = s.sitPrAar; $('#enhAntal').value = s.enhAntal; $('#enhIndkoeb').value = s.enhIndkoeb; $('#enhSalg').value = s.enhSalg;
+  $('#sdrKurs').value = fmt(num(s.sdrKurs), 2); $('#ladLaengde').value = fmt(num(s.ladLaengde), 1);
   $('#tillaegBasis').value = s.tillaegBasis;
   tegnIncoterm();
   $('#transportTid').value = s.transportTid;
@@ -2739,6 +2932,8 @@ function vaelgDelspoergsmaal(i) {
   fund = []; afsnitListe = [];
   const d = delspoergsmaalTekster[i];
   samletTekst = '===== ' + d.titel + ' =====' + String.fromCharCode(10) + d.tekst;
+  // vis det valgte bilags egne gemte resultater på Sammenlign
+  if (hentScenarier().some(x => x.case === d.titel)) { aktivCase = d.titel; if (typeof tegnSammenlign === 'function') tegnSammenlign(); }
   const res = findVaerdier(d.tekst);
   if (delspoergsmaalFuld) {
     const kand = findVirksomhedKandidater(normaliserTaltekst(delspoergsmaalFuld));
@@ -3364,11 +3559,29 @@ function findVaerdier(tekst) {
       data: { navn: 'Maut (vejafgift) ' + fmt(v, 1) + ' %', type: 'pct', sats: v, pctRefs: ['GRUNDFRAGT'] } }); }
   }
   // --- ekstra aflæsningssted: antallet står sjældent i tilbuddet, så det skal tjekkes ---
+  // Antallet regnes, hvis teksten siger både hvor mange modtagere der er ("fem forhandlere")
+  // og hvor mange stop prisen inkluderer ("inkluderer 1 aflæsningssted").
+  const TALORD_LILLE = { en: 1, et: 1, ét: 1, one: 1, to: 2, two: 2, tre: 3, three: 3, fire: 4, four: 4, fem: 5, five: 5, seks: 6, six: 6, syv: 7, seven: 7, otte: 8, eight: 8, ni: 9, nine: 9, ti: 10, ten: 10 };
+  const talAf = x => /^\d+$/.test(x) ? parseInt(x, 10) : (TALORD_LILLE[String(x).toLowerCase()] || 0);
+  const modtM = /\b(\d{1,2}|en|to|tre|fire|fem|seks|syv|otte|ni|ti|two|three|four|five|six|seven|eight|nine|ten)\s+(forhandlere|modtagere|kunder|leveringsadresser|butikker|dealers|consignees|customers)\b/i.exec(t);
+  const modtagere = modtM ? talAf(modtM[1]) : 0;
   const stopRe = new RegExp('ekstra\\s+afl(?:æ|ae)sningssted\\D{0,6}' + N + '\\s*' + VAL, 'gi');
   while ((m = stopRe.exec(t)) !== null) {
     const v = num(m[1]), val = valutaAf(m[2]) || 'DKK';
-    if (v > 0) { reserver(m); push({ pos: m.index, type: 'linje', usikker: true, label: 'Ekstra aflæsningssted (skriv selv antal)', vaerdi: fmt(v) + ' ' + val + ' pr. stop', kilde: m[0].trim(),
-      data: { navn: 'Ekstra aflæsningssteder', type: 'fast', valuta: val, sats: v } }); }
+    if (!(v > 0)) continue;
+    reserver(m);
+    const foran = t.slice(Math.max(0, m.index - 160), m.index);
+    const inkM = foran.match(/(?:inkluderer|inklusive|inkl\.?|including|includes)\s+(\d{1,2}|en|et|ét|to|tre|fire|one|two|three|four)\s+afl(?:æ|ae)sningssted/i);
+    const inkl = inkM ? talAf(inkM[1]) : -1;
+    if (modtagere > 0 && modtagere <= 20 && inkl >= 0) {
+      const ekstra = Math.max(0, modtagere - inkl);
+      if (ekstra > 0) push({ pos: m.index, type: 'linje', label: 'Ekstra aflæsningssteder ' + ekstra + ' × ' + fmt(v) + ' ' + val,
+        vaerdi: fmt(ekstra * v) + ' ' + val + ' (' + modtagere + ' modtagere, ' + inkl + ' inkluderet)', kilde: modtM[0].trim() + ' … ' + inkM[0].trim() + ' … ' + m[0].trim(),
+        data: { navn: 'Ekstra aflæsningssteder (' + ekstra + ' × ' + fmt(v) + ')', type: 'fast', valuta: val, sats: ekstra * v } });
+    } else {
+      push({ pos: m.index, type: 'linje', usikker: true, label: 'Ekstra aflæsningssted (skriv selv antal)', vaerdi: fmt(v) + ' ' + val + ' pr. stop', kilde: m[0].trim(),
+        data: { navn: 'Ekstra aflæsningssteder', type: 'fast', valuta: val, sats: v } });
+    }
   }
   // --- faste beløb for told og kørsel: "Fortoldning: 450 kr.", "Lastbil Billund – Ikast: 1.850 kr." ---
   const fastGebyrRe = new RegExp('\\b(fortoldning|toldbehandling|toldklarering|eksportklarering|importklarering|lastbil|eftertransport|fortransport|trucking)([^\\n\\d:]{0,30})?:\\s*' + N + '\\s*' + VAL, 'gi');
@@ -3612,9 +3825,41 @@ function findVaerdier(tekst) {
       data: { kode: kode, sted: sted, version: ver, prisgrundlag: prisgrundlag } });
   }
 
+  // --- situationen: hast, prøve, fast rute, skrøbeligt gods, bod, enhedspriser ---
+  {
+    const sit = (felt, vaerdi, mm, label, vis) => push({ pos: mm.index, type: 'situation', label: label, vaerdi: vis, kilde: mm[0].trim(), data: { felt: felt, vaerdi: vaerdi } });
+    let sm;
+    if ((sm = /\b(hastesending|hasteforsendelse|haster|akut|urgent|rush\s+shipment)\b/i.exec(t))) sit('sitFormaal', 'hast', sm, 'Situation', 'hastesending');
+    else if ((sm = /\b(pr(?:ø|oe)veforsendelse|pr(?:ø|oe)veperiode|pr(?:ø|oe)vesending|trial\s+shipment|test\s+shipment)\b/i.exec(t))) sit('sitFormaal', 'proeve', sm, 'Situation', 'prøveforsendelse');
+    if ((sm = /\b(hver\s+uge|ugentlig\w*|weekly|hver\s+m(?:å|aa)ned|m(?:å|aa)nedlig\w*|monthly)\b/i.exec(t))) {
+      const aar = /m(?:å|aa)ned|monthly/i.test(sm[0]) ? 12 : 52;
+      sit('sitPrAar', aar, sm, 'Gentages', aar + ' gange om året');
+      if (!/hast|akut|urgent/i.test(t)) sit('sitFormaal', 'fast', sm, 'Situation', 'fast rute');
+    }
+    if ((sm = /\b(kan\s+ikke\s+stables|skr(?:ø|oe)belig\w*|f(?:ø|oe)lsom\w*\s+over\s+for|fragile|transportskader)\b/i.exec(t))) sit('sitSkroebelig', true, sm, 'Godset', 'skrøbeligt eller kan ikke stables');
+    if ((sm = /\b(dagbod|bod\s+ved\s+forsinkelse|penalty|faste\s+afleveringsdatoer|levering\s+f(?:ø|oe)r\s+jul|lovet\s+levering)\b/i.exec(t))) sit('sitBod', true, sm, 'Frist', 'fast frist eller bod');
+    if ((sm = /\b(vigtig(?:ste)?\s+kunde|key\s+account|projektkunde|anmeldelser)\b/i.exec(t))) sit('sitKunde', 'vigtig', sm, 'Kunden', 'vigtig kunde');
+    const altE = /\b(?:i\s+alt|in\s+total|total)\s+(\d{1,6})\s+([a-zæøå]{3,})/i.exec(t);
+    const indE = new RegExp('(?:indk(?:ø|oe)bspris|k(?:ø|oe)bspris|kostpris|purchase\\s+price)\\D{0,12}' + N + '\\s*(?:kr|DKK)\\.?\\s*(?:pr\\.?|per)\\s*([a-zæøå]{3,})', 'i').exec(t);
+    const salE = new RegExp('(?:salgspris|udsalgspris|selling\\s+price)[^\\d\\n]{0,30}' + N + '\\s*(?:kr|DKK)\\.?\\s*(?:pr\\.?|per)\\s*([a-zæøå]{3,})', 'i').exec(t);
+    if (altE && indE && salE) {
+      push({ pos: indE.index, type: 'situation', label: 'Enhedsøkonomi', vaerdi: fmt(parseInt(altE[1], 10), 0) + ' ' + altE[2] + ', indkøb ' + fmt(num(indE[1])) + ' kr., salg ' + fmt(num(salE[1])) + ' kr.',
+        kilde: indE[0].trim() + ' … ' + salE[0].trim(), data: { felt: 'enheder', antal: parseInt(altE[1], 10), indkoeb: num(indE[1]), salg: num(salE[1]) } });
+    }
+  }
+
+  // --- transporttid som interval: "Transporttid 3 - 4 hverdage" (det længste tal bruges) ---
+  const tidIntRe = new RegExp('(?:transport(?:tid|time)|transit\\s*time|leveringstid)\\D{0,15}' + N + '\\s*[-–]\\s*' + N + '\\s*(hverdage|arbejdsdage|dage|days|uger|weeks)', 'gi');
+  while ((m = tidIntRe.exec(t)) !== null) {
+    let v = num(m[2]);
+    if (/ug|week/i.test(m[3])) v *= 7;
+    if (v > 0 && v < 400) { reserver(m); push({ pos: m.index, type: 'tid', label: 'Transporttid', vaerdi: fmt(v, 0) + ' dage (længste)', kilde: m[0].trim(), data: { dage: v } }); }
+  }
+
   // --- transporttid ---
   const tidRe = new RegExp('(?:transport(?:tid|time)|transit\\s*time|leveringstid|arrive[sd]?\\s*\\w*\\s*)\\D{0,25}' + N + '\\s*(dage|days|uger|weeks|dag|day|uge|week)', 'gi');
   while ((m = tidRe.exec(t)) !== null) {
+    if (erBrugt(m)) continue;
     let v = num(m[1]);
     if (/ug|week/i.test(m[2])) v *= 7;
     if (v > 0 && v < 400) { reserver(m); push({ pos: m.index, type: 'tid', label: 'Transporttid', vaerdi: fmt(v, 0) + ' dage', kilde: m[0].trim(), data: { dage: v } }); }
@@ -3716,7 +3961,7 @@ function navnFor(s) {
   return s.charAt(0).toUpperCase() + s.slice(1);
 }
 
-const FUND_IKON = { faktor: '📐', ldmFaktor: '🚛', ldmFragt: '🚛', vaegtPrKolli: '⚖️', antalKolli: '📦', virksomhed: '🏢', incoterm: '📜', kolli: '📦', vaegt: '⚖️', tiers: '📊', minFragt: '📊', linje: '💰', wmFragt: '🚢',
+const FUND_IKON = { situation: '🧭', faktor: '📐', ldmFaktor: '🚛', ldmFragt: '🚛', vaegtPrKolli: '⚖️', antalKolli: '📦', virksomhed: '🏢', incoterm: '📜', kolli: '📦', vaegt: '⚖️', tiers: '📊', minFragt: '📊', linje: '💰', wmFragt: '🚢',
   fastFragt: '🚢', kurs: '💱', vareVaerdi: '🏷️', vareVaerdiPrKolli: '🏷️', volumen: '📐', tid: '⏱️' };
 
 
@@ -3958,6 +4203,13 @@ function byggStateFraFund(valgte, navn, grund) {
     }
   });
 
+  valgte.filter(f => f.type === 'situation').forEach(f => {
+    const d = f.data;
+    if (d.felt === 'enheder') { s.enhAntal = d.antal; s.enhIndkoeb = d.indkoeb; s.enhSalg = d.salg; }
+    else if (d.felt === 'sitFormaal') { if (!s.sitFormaal || d.vaerdi === 'hast') s.sitFormaal = d.vaerdi; }
+    else s[d.felt] = d.vaerdi;
+  });
+
   const kx = valgte.filter(f => f.type === 'kontekst');
   if (kx.length) {
     const k = { formaal: '', formaalCitat: '', kundeNiveau: '', kundeCitat: '', gods: null, frist: null, krav: [] };
@@ -4022,7 +4274,9 @@ function indsaetFund() {
   // Muligheder hoerer til én case. Er der lagt en ny case ind, ryddes de gamle.
   const casenavn = caseNavnFraFiler() || 'Beregning';
   let start = hentScenarier();
-  if (aktivCase && aktivCase !== casenavn) start = [];
+  // Bilag fra samme fil har hver sine resultater. De slettes ikke, når man skifter bilag.
+  const erBilagISammeFil = n => delspoergsmaalTekster.some(d => d.titel === n);
+  if (aktivCase && aktivCase !== casenavn && !(erBilagISammeFil(aktivCase) && erBilagISammeFil(casenavn))) start = [];
   // Samme case sat ind igen: de muligheder, der kom fra casen sidst, erstattes.
   // Muligheder man selv har gemt med Gem som mulighed, bliver staaende.
   start = start.filter(x => !(x.import && x.case === casenavn));
@@ -4725,7 +4979,7 @@ function bind() {
   });
 
   const simple = ['caseNavn', 'virksomhed', 'antalForsendelser', 'volumenDirekte', 'antalKolliDirekte', 'vaegtTotal', 'vareVaerdi',
-    'faktor', 'minFragt', 'wmSats', 'fastFragt', 'ldmFaktor', 'ladBredde', 'lastHoejde', 'ldmSats', 'ldmMin', 'transportTid', 'frekvens', 'paalidelighed', 'afstand', 'co2Faktor', 'rente'];
+    'faktor', 'minFragt', 'wmSats', 'fastFragt', 'ldmFaktor', 'ladBredde', 'lastHoejde', 'ldmSats', 'ldmMin', 'sitPrAar', 'enhAntal', 'enhIndkoeb', 'enhSalg', 'sdrKurs', 'ladLaengde', 'transportTid', 'frekvens', 'paalidelighed', 'afstand', 'co2Faktor', 'rente'];
   simple.forEach(id => $('#' + id).addEventListener('input', e => { state[id] = e.target.value; tegnResultat(); }));
 
   ['vaegtKilde', 'afrunding', 'valutaFragt', 'tillaegBasis'].forEach(id =>
@@ -4785,6 +5039,8 @@ function bind() {
   $('#fragtType').addEventListener('change', e => { state.fragtType = e.target.value; visFragtBoks(); tegnResultat(); });
   $('#brugBreakpoint').addEventListener('change', e => { state.brugBreakpoint = e.target.checked; tegnResultat(); });
   $('#ldmOprund').addEventListener('change', e => { state.ldmOprund = e.target.checked; tegnResultat(); });
+  ['sitFormaal', 'sitKunde'].forEach(id => $('#' + id).addEventListener('change', e => { state[id] = e.target.value; tegnResultat(); }));
+  ['sitSkroebelig', 'sitBod'].forEach(id => $('#' + id).addEventListener('change', e => { state[id] = e.target.checked; tegnResultat(); }));
 
   $$('input[name=inputType]').forEach(r => r.addEventListener('change', e => { state.inputType = e.target.value; visInputType(); tegnResultat(); }));
 
