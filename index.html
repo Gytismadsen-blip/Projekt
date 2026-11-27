@@ -1338,9 +1338,12 @@ function beregn() {
       }
       case 'pct': {
         const grundlag = (l.pctRefs || []).reduce((sum, ref) => sum + (belobDKK[ref] || 0), 0);
-        v = grundlag * sats / 100;
+        const plusP = num(l.pctPlus) > 0 ? num(l.pctPlus) : 0;
+        v = grundlag * (1 + plusP / 100) * sats / 100;
         const navne = (l.pctRefs || []).map(r => refNavn(r)).join(' + ') || 'ingen valgt';
-        forklaring = fmt(sats, 2) + ' % af ' + navne + ' (' + fmt(grundlag) + ' DKK)';
+        forklaring = plusP
+          ? fmt(sats, 2) + ' % af (' + navne + ' = ' + fmt(grundlag) + ' DKK) + ' + fmt(plusP, 0) + ' % = ' + fmt(sats, 2) + ' % af ' + fmt(grundlag * (1 + plusP / 100)) + ' DKK'
+          : fmt(sats, 2) + ' % af ' + navne + ' (' + fmt(grundlag) + ' DKK)';
         break;
       }
     }
@@ -2727,6 +2730,7 @@ let aiFuldCaseTekst = '';   // hele casen, bruges i AI-prompt og citat-tjek
 let fund = [];
 let afsnitListe = [];   // transportmuligheder fundet i casen
 let delspoergsmaalTekster = [];   // delspørgsmål i en lang case
+let delspoergsmaalFuld = '';      // hele filen, så fx virksomhedsnavnet kan findes uden for det valgte delspørgsmål
 let delspoergsmaalPraeamb = '';
 let valgtDelspoergsmaal = -1;
 
@@ -2735,7 +2739,16 @@ function vaelgDelspoergsmaal(i) {
   fund = []; afsnitListe = [];
   const d = delspoergsmaalTekster[i];
   samletTekst = '===== ' + d.titel + ' =====' + String.fromCharCode(10) + d.tekst;
-  tilfoejFund(findVaerdier(d.tekst), d.titel);
+  const res = findVaerdier(d.tekst);
+  if (delspoergsmaalFuld) {
+    const kand = findVirksomhedKandidater(normaliserTaltekst(delspoergsmaalFuld));
+    if (kand.length) {
+      res.fund = res.fund.filter(x => x.type !== 'virksomhed');
+      res.fund.push({ id: uid(), valgt: true, pos: 0, afsnit: 0, type: 'virksomhed', label: 'Virksomhed', vaerdi: kand[0],
+        kilde: 'forslag fra hele filen: ' + kand.join(', '), data: { navn: kand[0], kandidater: kand } });
+    }
+  }
+  tilfoejFund(res, d.titel);
   $('#tekstDump').textContent = samletTekst.slice(0, 60000);
   tegnDelspoergsmaal();
   tegnFund();
@@ -2917,6 +2930,17 @@ function findDelspoergsmaal(tekst) {
   const t = String(tekst);
   if (t.length < 3000) return null;                       // korte cases deles ikke
   const linjer = t.split('\n');
+  // Et bilagshæfte med "Bilag 1: ...", "Bilag 2: ..." deles op pr. bilag, så tal
+  // fra ét bilag (fx lagerdata) ikke blandes med et andet (fx et transporttilbud).
+  {
+    const bh = []; let bp = 0;
+    linjer.forEach(l => { const st = bp; bp += l.length + 1; if (/^[ \t]*(?:bilag|appendix|annex)[ \t]+\d{1,2}[ \t]*[:.\-–]/i.test(l)) bh.push({ pos: st, titel: l.trim().replace(/\s{2,}/g, ' ').slice(0, 70) }); });
+    if (bh.length >= 3) {
+      const dele = bh.map((h, i) => ({ titel: h.titel, tekst: t.slice(h.pos, i + 1 < bh.length ? bh[i + 1].pos : t.length).trim() }))
+        .filter(d => d.tekst.length > 150 && /\d/.test(d.tekst));
+      if (dele.length >= 2) return { praeamble: t.slice(0, bh[0].pos).trim(), dele: dele };
+    }
+  }
   const heads = [];
   let pos = 0;
   linjer.forEach(l => {
@@ -2963,6 +2987,19 @@ function findAfsnit(tekst) {
 
   // 1. blokke med egentlige prislinjer, fx "USD - freight 1600, CAF 6%"
   let valgte = blokke.filter(b => b.tekst.split('\n').some(l => PRIS_LINJE.test(l)));
+  // 2a. overskrifter som "Tilbud A:" der står i samme blok (fx en PDF uden tomme linjer).
+  //     Hvert tilbud går fra sin overskrift til næste overskrift, et nyt bilag eller et sidetal.
+  if (valgte.length < 2) {
+    const seg = []; let p = 0, cur = null;
+    tekst.split('\n').forEach(l => {
+      const st = p; p += l.length + 1;
+      const erStop = /^[ \t]*(?:side[ \t]+\d+|bilag[ \t]+\d+|appendix[ \t]+\d+)\b/i.test(l);
+      if (MULIGHED_OVERSKRIFT.test(l)) { if (cur) { cur.slut = st; seg.push(cur); } cur = { start: st, slut: tekst.length }; }
+      else if (erStop && cur) { cur.slut = st; seg.push(cur); cur = null; }
+    });
+    if (cur) seg.push(cur);
+    if (seg.length >= 2) valgte = seg.map(x => ({ tekst: tekst.slice(x.start, x.slut), start: x.start, slut: x.slut }));
+  }
   // 2. ellers blokke med en tydelig overskrift som "Option 2" eller "Mulighed 2"
   if (valgte.length < 2) valgte = blokke.filter(b => b.tekst.split('\n').some(l => MULIGHED_OVERSKRIFT.test(l)));
   // 3. ellers blokke der selv naevner en grundfragt. En trappe af Q-satser er
@@ -3111,7 +3148,7 @@ function findVaerdier(tekst) {
   }
 
   // --- kolli med mål ---
-  const dimRe = new RegExp('(?:(\\d{1,4})\\s*(?:x\\s*)?(?:stk|crt|cartons?|carton|kartoner|kasser|kolli|colli|pcs|pieces|boxes|kasse|pakker)?\\.?[^\\n\\d]{0,40}?)?' +
+  const dimRe = new RegExp('(?:(\\d{1,4})(?![\\d.,])\\s*(?:x\\s*)?(?:stk|crt|cartons?|carton|kartoner|kasser|kolli|colli|pcs|pieces|boxes|kasse|pakker)?\\.?[^\\n\\d]{0,40}?)?' +
     '(\\d{1,4}(?:[.,]\\d+)?)\\s*[x×*]\\s*(\\d{1,4}(?:[.,]\\d+)?)\\s*[x×*]\\s*(\\d{1,4}(?:[.,]\\d+)?)\\s*(cm|mm|m\\b)?', 'gi');
   let m;
   while ((m = dimRe.exec(t)) !== null) {
@@ -3122,12 +3159,26 @@ function findVaerdier(tekst) {
     if (e === 'mm') { l /= 10; br /= 10; h /= 10; }
     if (e === 'm') { l *= 100; br *= 100; h *= 100; }
     if (l > 2000 || br > 2000 || h > 2000) continue;
+    // indvendige mål på en trailer eller container er ikke gods
+    const lnStart = t.lastIndexOf('\n', m.index) + 1;
+    const lnSlut = t.indexOf('\n', m.index + m[0].length);
+    const foranLinje = t.slice(lnStart, m.index + m[0].length);
+    if (/indvendig|inside\s+dimension|internal\s+dimension|standardtrailer|trailer\s*:|container\s*:|lad(?:ets|flade)/i.test(foranLinje)) continue;
     const stk = antal ? parseInt(antal, 10) : 1;
     const antalUkendt = !antal;
     if (stk > 100000) continue;
-    push({ pos: m.index, type: 'kolli', label: stk + ' kolli à ' + fmt(l, 0) + '×' + fmt(br, 0) + '×' + fmt(h, 0) + ' cm',
-           vaerdi: fmt(stk * l * br * h / 1000000, 4) + ' m³', kilde: m[0].trim(),
-           data: { antal: stk, antalUkendt: antalUkendt, l: l, b: br, h: h } });
+    // resten af linjen kan give vægt pr. kolli og stabelbarhed, fx "95 kg   Kan ikke stables"
+    const restLinje = t.slice(m.index + m[0].length, lnSlut < 0 ? t.length : lnSlut);
+    const kgM = restLinje.match(/^[ \t]*(\d{1,4}(?:[.,]\d+)?)[ \t]*kg\b/i);
+    let stabel;
+    if (/kan\s+ikke\s+stables|ikke\s+stabelbar|not\s+stackable|non[\s-]*stackable/i.test(restLinje)) stabel = 1;
+    const stM = restLinje.match(/maks\.?\s*(\d{1,2})\s*i\s*h(?:ø|oe)jden|max\.?\s*(\d{1,2})\s*(?:high|tiers?|layers?)/i);
+    if (stM) stabel = parseInt(stM[1] || stM[2], 10);
+    const kgV = kgM ? num(kgM[1]) : 0;
+    push({ pos: m.index, type: 'kolli', label: stk + ' kolli à ' + fmt(l, 0) + '×' + fmt(br, 0) + '×' + fmt(h, 0) + ' cm' +
+             (kgV > 0 ? ', ' + fmt(kgV) + ' kg' : '') + (stabel ? ', maks. ' + stabel + ' i højden' : ''),
+           vaerdi: fmt(stk * l * br * h / 1000000, 4) + ' m³', kilde: (m[0] + (kgM ? kgM[0] : '') + (stabel ? ' … ' + (stM ? stM[0] : 'kan ikke stables') : '')).trim(),
+           data: { antal: stk, antalUkendt: antalUkendt, l: l, b: br, h: h, vaegt: kgV, stabel: stabel } });
   }
 
   // --- maal skrevet som L/B/H hver for sig ---
@@ -3164,6 +3215,11 @@ function findVaerdier(tekst) {
   while ((m = vRe.exec(t)) !== null) {
     let v = num(m[1]);
     if (/^t/i.test(m[2])) v *= 1000;
+    if (/(?:pr\.?|per)\s*(?:kasse|kolli|colli|stk|carton|box|enhed|unit|palle|pallet)/i.test(m[0])) {
+      if (v > 0 && v < 100000) push({ pos: m.index, type: 'vaegtPrKolli', label: 'Vægt pr. kolli', vaerdi: fmt(v) + ' kg', kilde: m[0].trim(), data: { vaegt: v } });
+      continue;
+    }
+    if (/\b(?:pr\.?|per)\s/i.test(m[0])) continue;      // "Fragtberegningsvægt  Pris pr. 100 kg" er en prisenhed
     if (v > 0 && v < 5000000) push({ pos: m.index, type: 'vaegt', label: 'Bruttovægt', vaerdi: fmt(v) + ' kg', kilde: m[0].trim(), data: { vaegt: v } });
   }
   const vRe2 = new RegExp(N + '\\s*kg\\.?\\s*(?:i\\s*alt|in\\s*total|total|brutto)', 'gi');
@@ -3174,7 +3230,7 @@ function findVaerdier(tekst) {
 
   // --- Q-satser ---
   // Valutaen kan staa foer eller efter satsen: "Q100 EUR 5.11" og "Q 100 2,90 USD pr. kg"
-  const qRe = new RegExp('\\bQ\\s*(\\d{1,4})\\s*[:\\-]?\\s*(?:' + VAL + '\\s*)?' + N + '\\s*' + VAL + '?', 'gi');
+  const qRe = new RegExp('\\bQ\\s*(\\d{1,4})(?!\\d)\\s*(?:\\([^)\\n]{0,40}\\))?\\s*[:\\-]?\\s*(?:' + VAL + '\\s*)?' + N + '\\s*' + VAL + '?', 'gi');
   const tiers = [];
   let tierPos = -1;
   let tierValuta = '';
@@ -3185,6 +3241,11 @@ function findVaerdier(tekst) {
       if (tierPos < 0) tierPos = m.index;
       tiers.push({ fra: fra, sats: sats, val: m[2] || m[4] });
     }
+  }
+  // "N (under 45 kg) 6,10 USD" står over Q-satserne og er satsen fra 0 kg
+  if (tiers.length && !tiers.some(x => x.fra === 0)) {
+    const nM = new RegExp('(?:^|\\n)[ \\t]*N[ \\t]*\\([^)\\n]{0,40}\\)[ \\t]*(?:' + VAL + '[ \\t]*)?' + N + '[ \\t]*' + VAL + '?', 'i').exec(t);
+    if (nM && num(nM[2]) > 0 && num(nM[2]) < 1000) { tiers.unshift({ fra: 0, sats: num(nM[2]), val: nM[1] || nM[3] }); reserver(nM); }
   }
   // Luftfragt-tariffer skrevet uden Q: linjer som "N 50,00 per kg" og "45 29,00 per kg",
   // ofte med en "Min. 650" ovenover. Kun naar mindst tre saadanne linjer haenger sammen.
@@ -3236,11 +3297,95 @@ function findVaerdier(tekst) {
 
   // --- minimumssats ---
   // Valutaen kan staa foer eller efter beloebet: "M   EUR  51.09" eller "min. rate 51,09 EUR"
-  const mRe = new RegExp('\\b(?:M|minimum(?:ssats)?|min\\.?\\s*(?:rate|charge|sats))\\b\\s*[:\\-]?\\s*(?:' + VAL + '\\s*)?' + N + '\\s*' + VAL + '?', 'gi');
+  const mRe = new RegExp('\\b(?:M|minimum(?:ssats)?|min\\.?\\s*(?:rate|charge|sats))\\b(?:\\s*(?:pr\\.?|per)\\s*(?:forsendelse|shipment|sending))?\\s*[:\\-]?\\s*(?:' + VAL + '\\s*)?' + N + '\\s*' + VAL + '?', 'gi');
   while ((m = mRe.exec(t)) !== null) {
     if (erBrugt(m)) continue;
     const v = num(m[2]), val = valutaAf(m[1] || m[3]);
     if (v > 0 && val) { reserver(m); push({ pos: m.index, type: 'minFragt', label: 'Minimumssats M', vaerdi: fmt(v) + ' ' + val, kilde: m[0].trim(), data: { min: v, valuta: val } }); }
+  }
+
+  // --- omregningsfaktor: "1 m³ = 333 kg" eller "167 kg pr. m³" ---
+  const fakRe = new RegExp('1\\s*(?:m3|m³|cbm)\\s*=\\s*' + N + '\\s*kg|' + N + '\\s*kg\\s*(?:pr\\.?|per|\\/)\\s*(?:m3|m³|cbm)', 'gi');
+  while ((m = fakRe.exec(t)) !== null) {
+    const v = num(m[1] || m[2]);
+    if (v >= 100 && v <= 1000) { reserver(m); push({ pos: m.index, type: 'faktor', label: 'Omregningsfaktor', vaerdi: fmt(v, 0) + ' kg pr. m³', kilde: m[0].trim(), data: { faktor: v } }); }
+  }
+  // --- ladmeter: "1 ladmeter = 1.850 kg" ---
+  const ldmFRe = new RegExp('1\\s*(?:ladmeter|ldm|lademeter|loading\\s*met(?:er|re))\\s*=\\s*' + N + '\\s*kg', 'gi');
+  while ((m = ldmFRe.exec(t)) !== null) {
+    const v = num(m[1]);
+    if (v > 0 && v < 10000) { reserver(m); push({ pos: m.index, type: 'ldmFaktor', label: 'Kg pr. ladmeter', vaerdi: fmt(v, 0) + ' kg', kilde: m[0].trim(), data: { ldmFaktor: v } }); }
+  }
+  // --- pris pr. ladmeter: "1.080 kr. pr. påbegyndt ladmeter, minimum 4 ladmeter" ---
+  const ldmPRe = new RegExp(N + '\\s*' + VAL + '\\.?\\s*(?:pr\\.?|per)\\s*(p(?:å|aa)begyndt\\s*)?(?:ladmeter|ldm|lademeter)(?:[^\\n\\d]{0,25}?minimum\\s*' + N + '\\s*(?:ladmeter|ldm))?', 'gi');
+  while ((m = ldmPRe.exec(t)) !== null) {
+    const v = num(m[1]), val = valutaAf(m[2]) || 'DKK';
+    if (v > 0) { reserver(m); push({ pos: m.index, type: 'ldmFragt', label: 'Pris pr. ladmeter', vaerdi: fmt(v) + ' ' + val + (m[4] ? ', min. ' + fmt(num(m[4]), 0) + ' ldm' : '') + (m[3] ? ', påbegyndt = helt' : ''),
+      kilde: m[0].trim(), data: { sats: v, min: m[4] ? num(m[4]) : 0, oprund: !!m[3], valuta: val } }); }
+  }
+  // --- pris pr. tur (hel trailer): "9.600 kr. pr. tur" ---
+  const turRe = new RegExp(N + '\\s*' + VAL + '\\.?\\s*(?:pr\\.?|per)\\s*(?:tur|trip|load|vogn)\\b', 'gi');
+  while ((m = turRe.exec(t)) !== null) {
+    const foran = t.slice(Math.max(0, m.index - 90), m.index);
+    if (/tilk(?:ø|oe)b|retur|optional|ekstra/i.test(foran)) continue;   // tilkøb er ikke grundfragten
+    const v = num(m[1]), val = valutaAf(m[2]) || 'DKK';
+    if (v > 0) { reserver(m); push({ pos: m.index, type: 'fastFragt', label: 'Fast pris pr. tur', vaerdi: fmt(v) + ' ' + val, kilde: m[0].trim(), data: { sats: v, valuta: val, vej: true } }); }
+  }
+  // --- vægttabel med pris pr. 100 kg: "0 - 1.000 kg  185 kr." ... "Over 20.000 kg  52 kr." ---
+  {
+    const tabRe = /(?:^|\n)[ \t]*(?:(\d{1,3}(?:\.\d{3})*|\d+)[ \t]*[-–][ \t]*(\d{1,3}(?:\.\d{3})*|\d+)|(?:over|above|fra|from)[ \t]+(\d{1,3}(?:\.\d{3})*|\d+))[ \t]*kg[ \t]+(\d{1,5}(?:[.,]\d{1,2})?)[ \t]*(kr\.?|DKK|EUR|USD)?/gi;
+    let tm, raa = [], sidst = -99;
+    const faerdig = () => {
+      if (raa.length < 3) { raa = []; return; }
+      const foran = t.slice(Math.max(0, raa[0].pos - 160), raa[0].pos);
+      const pr100 = /(?:pr\.?|per)\s*100\s*kg/i.test(foran);
+      const val = valutaAf(raa.find(x => x.val) ? raa.find(x => x.val).val : '') || 'DKK';
+      const afr = /p(?:å|aa)begyndte\s*100\s*kg|commenced\s*100\s*kg|per\s*started\s*100\s*kg/i.test(t) ? '100kg' : '';
+      raa.forEach(x => reserver({ index: x.pos, 0: '' }));
+      push({ pos: raa[0].pos, type: 'tiers', label: 'Vægtklasser' + (pr100 ? ' (pris pr. 100 kg)' : ''),
+        vaerdi: raa.map(x => fmt(x.fra, 0) + ' kg: ' + fmt(x.pris, 2)).join(' · ') + ' ' + val + (pr100 ? ' pr. 100 kg' : ' pr. kg'),
+        kilde: 'tabel med ' + raa.length + ' vægtklasser',
+        data: { tiers: raa.map(x => ({ fra: x.fra, sats: pr100 ? x.pris / 100 : x.pris })), valuta: val, vej: true, afrunding: afr } });
+      raa = [];
+    };
+    while ((tm = tabRe.exec(t)) !== null) {
+      if (raa.length && tm.index - sidst > 200) faerdig();
+      const fra = tm[3] ? num(tm[3]) + 1 : num(tm[1]);
+      raa.push({ fra: fra, pris: num(tm[4]), val: tm[5], pos: tm.index });
+      sidst = tm.index + tm[0].length;
+    }
+    faerdig();
+  }
+  // --- vejafgift / maut i procent ---
+  const mautRe = new RegExp('(maut|vejafgift(?:still(?:æ|ae)g)?|road\\s*toll)\\D{0,25}' + N + '\\s*%', 'gi');
+  while ((m = mautRe.exec(t)) !== null) {
+    const v = num(m[2]);
+    if (v > 0 && v <= 100) { reserver(m); push({ pos: m.index, type: 'linje', label: 'Maut (vejafgift) ' + fmt(v, 1) + ' %', vaerdi: fmt(v, 2) + ' %', kilde: m[0].trim(),
+      data: { navn: 'Maut (vejafgift) ' + fmt(v, 1) + ' %', type: 'pct', sats: v, pctRefs: ['GRUNDFRAGT'] } }); }
+  }
+  // --- ekstra aflæsningssted: antallet står sjældent i tilbuddet, så det skal tjekkes ---
+  const stopRe = new RegExp('ekstra\\s+afl(?:æ|ae)sningssted\\D{0,6}' + N + '\\s*' + VAL, 'gi');
+  while ((m = stopRe.exec(t)) !== null) {
+    const v = num(m[1]), val = valutaAf(m[2]) || 'DKK';
+    if (v > 0) { reserver(m); push({ pos: m.index, type: 'linje', usikker: true, label: 'Ekstra aflæsningssted (skriv selv antal)', vaerdi: fmt(v) + ' ' + val + ' pr. stop', kilde: m[0].trim(),
+      data: { navn: 'Ekstra aflæsningssteder', type: 'fast', valuta: val, sats: v } }); }
+  }
+  // --- faste beløb for told og kørsel: "Fortoldning: 450 kr.", "Lastbil Billund – Ikast: 1.850 kr." ---
+  const fastGebyrRe = new RegExp('\\b(fortoldning|toldbehandling|toldklarering|eksportklarering|importklarering|lastbil|eftertransport|fortransport|trucking)([^\\n\\d:]{0,30})?:\\s*' + N + '\\s*' + VAL, 'gi');
+  while ((m = fastGebyrRe.exec(t)) !== null) {
+    if (erBrugt(m)) continue;
+    const efter = t.slice(m.index + m[0].length, m.index + m[0].length + 14);
+    if (/^\.?\s*(?:pr\.?|per|\/)\s*(?:kg|100|cbm|m3|m³|kolli|stk)/i.test(efter)) continue;
+    const v = num(m[3]), val = valutaAf(m[4]) || 'DKK';
+    const navnG = (m[1] + (m[2] || '')).replace(/\s+/g, ' ').trim();
+    if (v > 0 && v < 1000000) { reserver(m); push({ pos: m.index, type: 'linje', label: navnG.charAt(0).toUpperCase() + navnG.slice(1), vaerdi: fmt(v) + ' ' + val + ' fast', kilde: m[0].trim(),
+      data: { navn: navnG.charAt(0).toUpperCase() + navnG.slice(1), type: 'fast', valuta: val, sats: v } }); }
+  }
+  // --- antal kolli skrevet for sig: "18 kasser med Fjord-stole" ---
+  const antRe = /\b(\d{1,5})\s*(kasser|kolli|colli|cartons|kartoner|boxes|paller|pallets|pakker)\b/gi;
+  while ((m = antRe.exec(t)) !== null) {
+    const v = parseInt(m[1], 10);
+    if (v > 1 && v < 100000) push({ pos: m.index, type: 'antalKolli', label: 'Antal kolli', vaerdi: fmt(v, 0) + ' ' + m[2].toLowerCase(), kilde: m[0].trim(), data: { antal: v } });
   }
 
   // --- tillæg pr. kg ---
@@ -3317,6 +3462,15 @@ function findVaerdier(tekst) {
     const v = num(m[2]);
     if (v > 0 && v <= 100) {
       reserver(m);
+      // "0,35 % af forsikringssummen (varens værdi + fragt og omkostninger + 10 %)"
+      const efterF = t.slice(m.index + m[0].length, m.index + m[0].length + 140);
+      const plus = navnFor(m[1]) === 'Forsikring' && /fragt|freight|omkostning|cost/i.test(efterF) ? efterF.match(/\+\s*(\d{1,2})\s*%/) : null;
+      if (plus) {
+        const pp = num(plus[1]);
+        const navnP = 'Forsikring ' + fmt(v, 2) + ' % af (vareværdi + fragt og omkostninger) + ' + fmt(pp, 0) + ' %';
+        push({ pos: m.index, type: 'linje', label: navnP, vaerdi: fmt(v, 2) + ' %', kilde: (m[0] + efterF.slice(0, efterF.indexOf(')') + 1)).trim(),
+          data: { navn: navnP, type: 'pct', sats: v, pctPlus: pp, alleOmk: true, pctRefs: ['VAREVAERDI', 'GRUNDFRAGT'] } });
+      } else
       push({ pos: m.index, type: 'linje', label: navnFor(m[1]) + ' ' + fmt(v, 1) + ' %', vaerdi: fmt(v, 2) + ' %', kilde: m[0].trim(),
         data: { navn: navnFor(m[1]) + ' ' + fmt(v, 1) + ' %', type: 'pct', sats: v, pctRefs: pctGrundlagFor(navnFor(m[1])) } });
     }
@@ -3337,7 +3491,15 @@ function findVaerdier(tekst) {
     const val = valutaAf(m[2] || m[4]);
     if (!val || v <= 0 || v > 10000000) continue;   // kun med tydelig valuta, ellers bliver det gaetteri
     const efter = t.slice(m.index + m[0].length, m.index + m[0].length + 14);
-    if (/^\s*(?:pr\.?|per|\/)\s*(?:kg|100|cbm|m3|m³|kolli|stk)|^\s*%|^\s*w\s*\/\s*m/i.test(efter)) continue;
+    const prKg = efter.match(/^\.?\s*(?:pr\.?|per|\/)\s*(100\s*)?kg\b/i);
+    if (prKg && v > 0 && v < 1000) {
+      const navnK = m[1].trim().replace(/\s+/g, ' ');
+      reserver(m);
+      push({ pos: m.index, type: 'linje', label: navnK, vaerdi: fmt(v, 2) + ' ' + val + (prKg[1] ? ' pr. 100 kg' : ' pr. kg'), kilde: (m[0] + prKg[0]).trim(),
+        data: { navn: navnK.charAt(0).toUpperCase() + navnK.slice(1), type: prKg[1] ? 'kg100' : 'kg', valuta: val, sats: v } });
+      continue;
+    }
+    if (/^\.?\s*(?:pr\.?|per|\/)\s*(?:kg|100|cbm|m3|m³|kolli|stk)|^\s*%|^\s*w\s*\/\s*m/i.test(efter)) continue;
     const navn = m[1].trim().replace(/\s+/g, ' ');
     const negativ = /kompensation|compensation|rabat|discount|fradrag|godtg(?:ø|oe)relse|refusion|refund/i.test(m[0]);
     const belob = negativ ? -v : v;
@@ -3392,9 +3554,25 @@ function findVaerdier(tekst) {
     if (v > 0) push({ pos: m.index, type: 'vareVaerdi', label: 'Vareværdi i alt', vaerdi: fmt(v) + ' DKK', kilde: m[0].trim(), data: { vaerdi: v } });
   }
 
+  // --- vareværdi ud fra "650 kr. pr. stol" og "i alt 72 stole" ---
+  {
+    const prM = new RegExp('(?:indk(?:ø|oe)bspris|k(?:ø|oe)bspris|vare?v(?:æ|ae)rdi|purchase\\s+price|unit\\s+value)\\D{0,12}' + N + '\\s*(kr|DKK|EUR|USD)\\.?\\s*(?:pr\\.?|per)\\s*([a-zæøå]{3,})', 'i').exec(t);
+    const altM = /\b(?:i\s+alt|in\s+total|total)\s+(\d{1,6})\s+([a-zæøå]{3,})/i.exec(t);
+    if (prM && altM && prM[3].slice(0, 3).toLowerCase() === altM[2].slice(0, 3).toLowerCase()) {
+      const pris = num(prM[1]), antalE = parseInt(altM[1], 10), val = valutaAf(prM[2]) || 'DKK';
+      if (pris > 0 && antalE > 0 && val === 'DKK') {
+        push({ pos: prM.index, type: 'vareVaerdi', label: 'Vareværdi i alt', vaerdi: fmt(pris * antalE) + ' DKK (' + fmt(antalE, 0) + ' × ' + fmt(pris) + ')',
+          kilde: prM[0].trim() + ' … ' + altM[0].trim(), data: { vaerdi: pris * antalE } });
+      }
+    }
+  }
+
   // --- volumen direkte ---
   const volRe = new RegExp(N + '\\s*(?:m3|m³|cbm)(?![a-z0-9])', 'gi');
   while ((m = volRe.exec(t)) !== null) {
+    if (erBrugt(m)) continue;
+    if (/[\d.]$/.test(t.slice(Math.max(0, m.index - 1), m.index))) continue;     // del af en dato eller et større tal
+    if (/\d{4}\s*M3$/.test(m[0])) continue;                                        // "04.2026 M3" er en milepæl
     const v = num(m[1]);
     if (v > 0 && v < 100000) push({ pos: m.index, type: 'volumen', label: 'Volumen', vaerdi: fmt(v, 3) + ' m³', kilde: m[0].trim(), data: { volumen: v } });
   }
@@ -3484,7 +3662,8 @@ function findVaerdier(tekst) {
 // Nogle felter kan kun have en vaerdi. Findes flere, markeres kun den foerste,
 // saa en case med flere tilbud ikke stille overskriver sig selv.
 function markerKonflikter(liste) {
-  const enkelt = ['vaegt', 'volumen', 'container', 'tid', 'tiers', 'minFragt', 'fastFragt', 'wmFragt', 'vareVaerdi', 'vareVaerdiPrKolli', 'incoterm'];
+  const enkelt = ['vaegt', 'volumen', 'container', 'tid', 'tiers', 'minFragt', 'fastFragt', 'wmFragt', 'vareVaerdi', 'vareVaerdiPrKolli', 'incoterm',
+    'faktor', 'ldmFaktor', 'ldmFragt', 'vaegtPrKolli', 'antalKolli'];
   // Konflikt gaelder kun inden for samme mulighed. To fragtsatser i hver sin
   // mulighed er ikke et valg mellem to tal - de skal begge bruges, hver sit sted.
   const noegle = x => (x.afsnit || 0) + '|' + (x.type === 'kurs' ? 'kurs:' + x.data.valuta : x.type);
@@ -3537,7 +3716,7 @@ function navnFor(s) {
   return s.charAt(0).toUpperCase() + s.slice(1);
 }
 
-const FUND_IKON = { virksomhed: '🏢', incoterm: '📜', kolli: '📦', vaegt: '⚖️', tiers: '📊', minFragt: '📊', linje: '💰', wmFragt: '🚢',
+const FUND_IKON = { faktor: '📐', ldmFaktor: '🚛', ldmFragt: '🚛', vaegtPrKolli: '⚖️', antalKolli: '📦', virksomhed: '🏢', incoterm: '📜', kolli: '📦', vaegt: '⚖️', tiers: '📊', minFragt: '📊', linje: '💰', wmFragt: '🚢',
   fastFragt: '🚢', kurs: '💱', vareVaerdi: '🏷️', vareVaerdiPrKolli: '🏷️', volumen: '📐', tid: '⏱️' };
 
 
@@ -3660,7 +3839,16 @@ function byggStateFraFund(valgte, navn, grund) {
   if (navn) s.caseNavn = navn;
 
   const kolli = valgte.filter(f => f.type === 'kolli');
-  if (kolli.length) { s.kolli = kolli.map(f => ({ antal: f.data.antal, l: f.data.l, b: f.data.b, h: f.data.h, vaegt: 0 })); s.inputType = 'kolli'; s.kolliAntalUkendt = kolli.some(f => f.data.antalUkendt); }
+  if (kolli.length) {
+    s.kolli = kolli.map(f => ({ antal: f.data.antal, l: f.data.l, b: f.data.b, h: f.data.h, vaegt: f.data.vaegt || 0, stabel: f.data.stabel || 1 }));
+    s.inputType = 'kolli'; s.kolliAntalUkendt = kolli.some(f => f.data.antalUkendt);
+    // "18 kasser" skrevet for sig hører til den ene kollilinje, hvis antallet ikke stod ved målene
+    const ak = valgte.find(f => f.type === 'antalKolli');
+    if (ak && kolli.length === 1 && kolli[0].data.antalUkendt) { s.kolli[0].antal = ak.data.antal; s.kolliAntalUkendt = false; }
+    const vpk = valgte.find(f => f.type === 'vaegtPrKolli');
+    if (vpk) s.kolli.forEach(k => { if (!(num(k.vaegt) > 0)) k.vaegt = vpk.data.vaegt; });
+    if (s.kolli.every(k => num(k.vaegt) > 0)) s.vaegtKilde = 'kolli';
+  }
 
   const mg = valgte.find(f => f.type === 'maengde');
   if (mg && !kolli.length) {
@@ -3676,13 +3864,16 @@ function byggStateFraFund(valgte, navn, grund) {
   if (vol.length && !kolli.length && !mg && !cont) { s.inputType = 'direkte'; s.volumenDirekte = vol[0].data.volumen; }
 
   const v = valgte.filter(f => f.type === 'vaegt');
-  if (v.length) { s.vaegtKilde = 'manuel'; s.vaegtTotal = v[0].data.vaegt; }
+  if (v.length && s.vaegtKilde !== 'kolli') { s.vaegtKilde = 'manuel'; s.vaegtTotal = v[0].data.vaegt; }
 
   const ti = valgte.find(f => f.type === 'tiers');
   if (ti) {
     s.fragtType = 'trappe'; s.tiers = ti.data.tiers.slice(); if (ti.data.valuta) s.valutaFragt = ti.data.valuta;
+    if (ti.data.afrunding) s.afrunding = ti.data.afrunding;
+    // en vægttabel med pris pr. 100 kg er vejtransport (stykgods)
+    if (ti.data.vej) { s.mode = 'vejEU'; s.faktor = MODES.vejEU.faktor; }
     // en trappesats pr. kg er luftfragt, medmindre casen tydeligt siger andet
-    if (/\b(airport|airfreight|air\s?freight|luftfragt|fragtfly|cargo\s+aircraft|lufthavn|by\s+air)\b/i.test(samletTekst) ||
+    else if (/\b(airport|airfreight|air\s?freight|luftfragt|fragtfly|cargo\s+aircraft|lufthavn|by\s+air)\b/i.test(samletTekst) ||
         (!/\b(sea|ocean|vessel|søfragt|skib|containership|rederi)\b/i.test(samletTekst) && ti.data.tiers.length && ti.data.tiers.some(x => x.fra <= 45))) {
       s.mode = 'luft'; s.faktor = 1000 / 6;
     }
@@ -3695,7 +3886,13 @@ function byggStateFraFund(valgte, navn, grund) {
   if (wm && !ti) { s.fragtType = 'wm'; s.wmSats = wm.data.sats; s.mode = 'soe'; s.faktor = 1000; if (wm.data.valuta) s.valutaFragt = wm.data.valuta; }
 
   const ff = valgte.find(f => f.type === 'fastFragt');
-  if (ff && !ti && !wm) { s.fragtType = 'fast'; s.fastFragt = ff.data.sats; s.mode = 'soe'; s.faktor = 1000; if (ff.data.valuta) s.valutaFragt = ff.data.valuta; }
+  if (ff && !ti && !wm) { s.fragtType = 'fast'; s.fastFragt = ff.data.sats; s.mode = ff.data.vej ? 'vejEU' : 'soe'; s.faktor = ff.data.vej ? MODES.vejEU.faktor : 1000; if (ff.data.valuta) s.valutaFragt = ff.data.valuta; }
+
+  const lf = valgte.find(f => f.type === 'ldmFragt');
+  if (lf && !ti && !wm) { s.fragtType = 'ldm'; s.ldmSats = lf.data.sats; s.ldmMin = lf.data.min || 0; s.ldmOprund = true; s.valutaFragt = lf.data.valuta || 'DKK'; s.mode = 'vejEU'; s.faktor = MODES.vejEU.faktor; }
+  const lfk = valgte.find(f => f.type === 'ldmFaktor');
+  if (lfk) s.ldmFaktor = lfk.data.ldmFaktor;
+  const fk = valgte.find(f => f.type === 'faktor');
 
   s.kursFundet = valgte.filter(f => f.type === 'kurs').map(f => String(f.data.valuta).toUpperCase());
   valgte.filter(f => f.type === 'kurs').forEach(f => {
@@ -3719,6 +3916,8 @@ function byggStateFraFund(valgte, navn, grund) {
 
   const md = valgte.find(f => f.type === 'mode');
   if (md && MODES[md.data.mode]) { s.mode = md.data.mode; s.faktor = MODES[md.data.mode].faktor; s.co2Faktor = MODES[md.data.mode].co2; }
+  // en faktor, der står i casen, slår standarden for transportformen
+  if (fk) s.faktor = fk.data.faktor;
 
   const inco = valgte.find(f => f.type === 'incoterm');
   if (inco) { s.incoterm = inco.data.kode; s.incotermSted = inco.data.sted; s.incotermVersion = inco.data.version; s.incotermPrisgrundlag = !!inco.data.prisgrundlag; }
@@ -3743,8 +3942,11 @@ function byggStateFraFund(valgte, navn, grund) {
   const honorarer = s.linjer.filter(l => l.type === 'pct' && erHonorar(l));
   s.linjer = s.linjer.filter(l => honorarer.indexOf(l) < 0).concat(honorarer);
 
+  const forsikAlle = s.linjer.filter(l => l.type === 'pct' && l.alleOmk);
+  s.linjer = s.linjer.filter(l => forsikAlle.indexOf(l) < 0).concat(forsikAlle);
   s.linjer.forEach((l, i) => {
     if (l.type !== 'pct') return;
+    if (l.alleOmk) { l.pctRefs = ['VAREVAERDI', 'GRUNDFRAGT'].concat(s.linjer.slice(0, i).map(x => x.id)); return; }
     if (erBraendstof(l)) {
       // brændstoftillæg i procent hører til vejtransporten, hvis der er en
       const vej = s.linjer.filter(x => x.type !== 'pct' && erVejtransport(x) && x.aktiv);
@@ -3885,6 +4087,7 @@ async function haandterFiler(filer) {
         // Lang case med flere delspørgsmål: lad brugeren vælge ét
         delspoergsmaalTekster = delsp.dele.map(d => ({ titel: d.titel, tekst: d.tekst }));
         delspoergsmaalPraeamb = delsp.praeamble;
+        delspoergsmaalFuld = tekst;
         nye = 0;
         linje.innerHTML = '<span class="text-blue-400">?</span> ' + esc(file.name) +
           '<div class="text-[11px] text-blue-200 ml-6">Casen har ' + delsp.dele.length + ' delspørgsmål. Vælg nedenfor, hvilket du vil regne på.</div>';
@@ -4730,7 +4933,7 @@ function bind() {
       ' bliver ryddet. Gemte cases bliver liggende.')) return;
     fund = []; afsnitListe = []; samletTekst = ''; aiFuldCaseTekst = ''; opdelingTilstand = 'auto'; aktivCase = '';
     state.kontekst = null; state.vurdering = null;
-    delspoergsmaalTekster = []; valgtDelspoergsmaal = -1; delspoergsmaalPraeamb = '';
+    delspoergsmaalTekster = []; valgtDelspoergsmaal = -1; delspoergsmaalPraeamb = ''; delspoergsmaalFuld = '';
     aiRaekker = []; if ($('#aiKontrol')) { $('#aiKontrol').innerHTML = ''; $('#aiKontrol').classList.add('hidden'); }
     if ($('#aiPromptBoks')) $('#aiPromptBoks').classList.add('hidden');
     if ($('#aiSvar')) $('#aiSvar').value = '';
