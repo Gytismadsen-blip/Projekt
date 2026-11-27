@@ -284,7 +284,7 @@
       <div class="scroll">
         <table class="w-full text-sm min-w-[560px]">
           <thead class="text-slate-400 text-xs uppercase">
-            <tr><th class="text-left">Antal</th><th class="text-left">Længde cm</th><th class="text-left">Bredde cm</th><th class="text-left">Højde cm</th><th class="text-left">Vægt pr. stk. kg</th><th class="text-right">m³ i alt</th><th></th></tr>
+            <tr><th class="text-left">Antal</th><th class="text-left">Længde cm</th><th class="text-left">Bredde cm</th><th class="text-left">Højde cm</th><th class="text-left">Vægt pr. stk. kg</th><th class="text-left" title="Hvor mange kolli der må stå oven på hinanden. 1 = kan ikke stables.">Maks. i højden</th><th class="text-right">m³ i alt</th><th></th></tr>
           </thead>
           <tbody id="kolliRows"></tbody>
         </table>
@@ -339,8 +339,17 @@
         <select id="afrunding" class="text-sm">
           <option value="kg">Op til hele kg</option>
           <option value="halvkg">Op til halve kg</option>
+          <option value="100kg">Op til påbegyndte 100 kg</option>
           <option value="ingen">Ingen afrunding</option>
         </select>
+      </div>
+    </div>
+    <div class="mt-3 border-t border-[#1e2836] pt-3">
+      <div class="text-xs text-slate-400 mb-2">Ladmeter (vejtransport). Et ladmeter er 1 meter af lastbilens gulv i hele bredden. Gods, der ikke kan stables, fylder gulvet, selv om det vejer lidt. Lad &laquo;1 ladmeter svarer til&raquo; stå på 0, hvis tilbuddet ikke bruger ladmeter.</div>
+      <div class="flex flex-wrap gap-4 items-end">
+        <div><div class="text-xs text-slate-400 mb-1">1 ladmeter svarer til (kg)</div><input id="ldmFaktor" class="num w-28" value="0"></div>
+        <div><div class="text-xs text-slate-400 mb-1">Ladbredde (m)</div><input id="ladBredde" class="num w-24" value="2,4"></div>
+        <div><div class="text-xs text-slate-400 mb-1">Indvendig højde (cm)</div><input id="lastHoejde" class="num w-24" value="265"></div>
       </div>
     </div>
     <div id="vaegtResultat" class="mt-4 scroll"></div>
@@ -355,7 +364,8 @@
         <select id="fragtType" class="text-sm">
           <option value="trappe">Trappesats pr. kg (Q-satser, luftfragt)</option>
           <option value="wm">Pris pr. w/m (måleton)</option>
-          <option value="fast">Fast pris (fx pr. container)</option>
+          <option value="ldm">Pris pr. ladmeter (partigods)</option>
+          <option value="fast">Fast pris (fx pr. container eller hel trailer)</option>
         </select>
       </div>
       <div><div class="text-xs text-slate-400 mb-1">Valuta</div><select id="valutaFragt" class="text-sm"><option>DKK</option><option>USD</option><option>EUR</option></select></div>
@@ -376,6 +386,11 @@
     </div>
 
     <div id="wmBoks" class="hidden"><div class="text-xs text-slate-400 mb-1">Pris pr. w/m</div><input id="wmSats" class="num w-32" value="0"></div>
+    <div id="ldmBoks" class="hidden flex-wrap gap-4 items-end">
+      <div><div class="text-xs text-slate-400 mb-1">Pris pr. ladmeter</div><input id="ldmSats" class="num w-32" value="0"></div>
+      <div><div class="text-xs text-slate-400 mb-1">Minimum ladmeter</div><input id="ldmMin" class="num w-24" value="0"></div>
+      <label class="flex items-center gap-2 text-sm"><input type="checkbox" id="ldmOprund" checked class="accent-blue-500"> Påbegyndt ladmeter tæller som helt</label>
+    </div>
     <div id="fastBoks" class="hidden"><div class="text-xs text-slate-400 mb-1">Fast fragtbeløb</div><input id="fastFragt" class="num w-32" value="0"></div>
 
     <div id="trappeResultat" class="mt-4 scroll"></div>
@@ -891,6 +906,7 @@ function tomState() {
     fragtType: 'trappe', valutaFragt: 'USD',
     tiers: [{ fra: 0, sats: 0 }], minFragt: 0, brugBreakpoint: true,
     wmSats: 0, fastFragt: 0,
+    ldmFaktor: 0, ladBredde: 2.4, lastHoejde: 265, ldmSats: 0, ldmMin: 0, ldmOprund: true,
     tillaegBasis: 'fragtpligtig', linjer: [],
     virksomhed: '', virksomhedKandidater: [],
     incoterm: '', incotermSted: '', incotermVersion: '',
@@ -933,6 +949,9 @@ function tegnValutaer() {
   $('#valutaRows').innerHTML = '<tr class="text-slate-500"><td class="font-medium">DKK</td><td class="num pl-3">1,00</td><td class="text-xs">100</td><td></td></tr>' + rows;
   tegnValutaListe();
 }
+
+// Maks. i højden for en kollilinje. Tomt eller ugyldigt felt = 1 (kan ikke stables).
+function stabelAf(k) { const v = Math.floor(num(k && k.stabel)); return v >= 1 ? v : 1; }
 
 function nyLinje(o) {
   return Object.assign({ id: uid(), navn: '', aktiv: true, type: 'fast', valuta: 'DKK', sats: 0, sats2: 0, min: 0, gentag: true, pctRefs: [] }, o || {});
@@ -1219,13 +1238,23 @@ function beregn() {
   const s = state;
   const antal = Math.max(1, num(s.antalForsendelser));
 
-  let volumen = 0, vaegtFraKolli = 0, antalKolli = 0;
+  let volumen = 0, vaegtFraKolli = 0, antalKolli = 0, ladmeter = 0;
+  const ldmLinjer = [];
+  const bredde = num(s.ladBredde) > 0 ? num(s.ladBredde) : 2.4;
   if (s.inputType === 'kolli') {
     s.kolli.forEach(k => {
       const a = num(k.antal);
       volumen += a * (num(k.l) * num(k.b) * num(k.h)) / 1000000;
       vaegtFraKolli += a * num(k.vaegt);
       antalKolli += a;
+      // Ladmeter: pladser på gulvet = antal ÷ maks. i højden (rundet op), hver plads fylder L × B
+      const st = stabelAf(k);
+      if (a > 0 && num(k.l) > 0 && num(k.b) > 0) {
+        const pladser = Math.ceil(a / st);
+        const m2 = pladser * num(k.l) * num(k.b) / 10000;
+        ladmeter += m2 / bredde;
+        ldmLinjer.push({ antal: a, stabel: st, pladser: pladser, l: num(k.l), b: num(k.b), m2: m2, ldm: m2 / bredde });
+      }
     });
   } else {
     volumen = num(s.volumenDirekte);
@@ -1235,10 +1264,16 @@ function beregn() {
   const faktiskVaegt = s.vaegtKilde === 'kolli' ? vaegtFraKolli : num(s.vaegtTotal);
   const faktor = num(s.faktor);
   const volumenVaegt = volumen * faktor;
-  let fragtpligtig = Math.max(faktiskVaegt, volumenVaegt);
-  if (s.afrunding === 'kg') fragtpligtig = Math.ceil(fragtpligtig);
-  else if (s.afrunding === 'halvkg') fragtpligtig = Math.ceil(fragtpligtig * 2) / 2;
-  const styrende = volumenVaegt > faktiskVaegt ? 'rumfanget' : 'vægten';
+  const ldmFaktor = num(s.ldmFaktor);
+  const ldmVaegt = ldmFaktor > 0 ? ladmeter * ldmFaktor : 0;
+  let fragtpligtig = Math.max(faktiskVaegt, volumenVaegt, ldmVaegt);
+  // små afrundingsfejl (fx 1672,0000001) må ikke give et ekstra kg eller 100 kg
+  const ru = x => Math.round(x * 1e6) / 1e6;
+  if (s.afrunding === 'kg') fragtpligtig = Math.ceil(ru(fragtpligtig));
+  else if (s.afrunding === 'halvkg') fragtpligtig = Math.ceil(ru(fragtpligtig * 2)) / 2;
+  else if (s.afrunding === '100kg') fragtpligtig = Math.ceil(ru(fragtpligtig / 100)) * 100;
+  const styrende = (ldmVaegt > volumenVaegt && ldmVaegt > faktiskVaegt) ? 'ladmeteret'
+    : volumenVaegt > faktiskVaegt ? 'rumfanget' : 'vægten';
   const maaleton = fragtpligtig / 1000;
 
   const kurs = kursMap();
@@ -1250,7 +1285,9 @@ function beregn() {
     const egen = egne.length ? egne[egne.length - 1] : null;
     if (egen) kandidater.push({ vaegt: fragtpligtig, sats: num(egen.sats), fra: num(egen.fra), belob: fragtpligtig * num(egen.sats), egen: true });
     tiers.filter(t => num(t.fra) > fragtpligtig).forEach(t => {
-      kandidater.push({ vaegt: num(t.fra), sats: num(t.sats), fra: num(t.fra), belob: num(t.fra) * num(t.sats), egen: false });
+      // ved afrunding til påbegyndte 100 kg betales der mindst for klassens grænse rundet op til hele 100 kg
+      const v = s.afrunding === '100kg' ? Math.ceil(num(t.fra) / 100) * 100 : num(t.fra);
+      kandidater.push({ vaegt: v, sats: num(t.sats), fra: num(t.fra), belob: v * num(t.sats), egen: false });
     });
     if (kandidater.length) {
       valgt = s.brugBreakpoint ? kandidater.reduce((a, b) => b.belob < a.belob ? b : a) : (kandidater.find(k => k.egen) || kandidater[0]);
@@ -1262,6 +1299,14 @@ function beregn() {
   let grundfragtOrig = valgt ? valgt.belob : 0;
   if (s.fragtType === 'wm') { grundfragtOrig = num(s.wmSats) * maaleton; fragtForklaring = fmt(maaleton, 3) + ' w/m × ' + fmt(num(s.wmSats), 2) + ' ' + s.valutaFragt; }
   if (s.fragtType === 'fast') { grundfragtOrig = num(s.fastFragt); fragtForklaring = 'Fast beløb'; }
+  let ldmAfregnet = 0, ldmMinRamt = false;
+  if (s.fragtType === 'ldm') {
+    ldmAfregnet = s.ldmOprund ? Math.ceil(ru(ladmeter)) : ladmeter;
+    if (num(s.ldmMin) > 0 && ldmAfregnet < num(s.ldmMin)) { ldmAfregnet = num(s.ldmMin); ldmMinRamt = true; }
+    grundfragtOrig = ldmAfregnet * num(s.ldmSats);
+    fragtForklaring = fmt(ldmAfregnet, s.ldmOprund || ldmMinRamt ? 0 : 2) + ' ladmeter × ' + fmt(num(s.ldmSats), 2) + ' ' + s.valutaFragt +
+      (ldmMinRamt ? ' (minimum)' : '');
+  }
 
   let minRamt = false;
   if (num(s.minFragt) > 0 && grundfragtOrig < num(s.minFragt)) { grundfragtOrig = num(s.minFragt); minRamt = true; fragtForklaring = 'Minimumssats M'; }
@@ -1318,6 +1363,7 @@ function beregn() {
   const co2 = (faktiskVaegt / 1000) * num(s.afstand) * num(s.co2Faktor) / 1000 * antal; // kg CO2
 
   return { volumen, faktiskVaegt, volumenVaegt, fragtpligtig, styrende, maaleton, antalKolli, antal,
+           ladmeter, ldmVaegt, ldmFaktor, ldmLinjer, bredde, ldmAfregnet, ldmMinRamt,
            kandidater, valgt, minRamt, grundfragtOrig, grundfragtDKK, grundfragtPrForsendelse, fragtForklaring,
            poster, tillaegDKK, total, basisVaegt, afregnetVaegt, kurs, vareVaerdi, kapitalbinding, co2 };
 }
@@ -1333,6 +1379,12 @@ function valider() {
       if (num(k.antal) < 1) fejl.push('Kolli-linje ' + (i + 1) + ': antal skal være mindst 1.');
       if (maal.some(x => x <= 0)) fejl.push('Kolli-linje ' + (i + 1) + ': længde, bredde og højde skal alle være større end 0.');
       if (num(k.vaegt) < 0) fejl.push('Kolli-linje ' + (i + 1) + ': vægten kan ikke være negativ.');
+      if (k.stabel !== undefined && String(k.stabel).trim() !== '' && num(k.stabel) < 1) fejl.push('Kolli-linje ' + (i + 1) + ': maks. i højden skal være mindst 1.');
+      if (num(s.ldmFaktor) > 0 || s.fragtType === 'ldm') {
+        const hoej = num(s.lastHoejde);
+        if (hoej > 0 && stabelAf(k) * num(k.h) > hoej)
+          fejl.push('Kolli-linje ' + (i + 1) + ': ' + stabelAf(k) + ' stk. i højden er ' + fmt(stabelAf(k) * num(k.h), 0) + ' cm, men der er kun ' + fmt(hoej, 0) + ' cm indvendig højde.');
+      }
     });
   } else {
     if (num(s.volumenDirekte) < 0) fejl.push('Rumfanget kan ikke være negativt.');
@@ -1343,7 +1395,10 @@ function valider() {
   if (!(num(s.faktor) > 0)) fejl.push('Omregningsfaktoren skal være større end 0.');
   if (num(s.antalForsendelser) < 1) fejl.push('Antal forsendelser skal være mindst 1.');
   if ((s.tiers || []).some(t => num(t.sats) < 0 || num(t.fra) < 0)) fejl.push('En vægtklasse har en negativ sats eller grænse.');
-  if (num(s.wmSats) < 0 || num(s.fastFragt) < 0 || num(s.minFragt) < 0) fejl.push('Grundfragten kan ikke være negativ.');
+  if (num(s.wmSats) < 0 || num(s.fastFragt) < 0 || num(s.minFragt) < 0 || num(s.ldmSats) < 0 || num(s.ldmMin) < 0) fejl.push('Grundfragten kan ikke være negativ.');
+  if (num(s.ldmFaktor) < 0) fejl.push('Kg pr. ladmeter kan ikke være negativ.');
+  if ((num(s.ldmFaktor) > 0 || s.fragtType === 'ldm') && !(num(s.ladBredde) > 0)) fejl.push('Ladbredden skal være større end 0.');
+  if ((num(s.ldmFaktor) > 0 || s.fragtType === 'ldm') && s.inputType !== 'kolli') fejl.push('Ladmeter kan kun regnes ud fra kolli med mål. Vælg "Fra kolli".');
   s.linjer.forEach(l => {
     if (l.aktiv && num(l.sats) < 0 && !MINUS_OK.test(l.navn || ''))
       fejl.push((l.navn || 'En linje') + ' har et negativt beløb. Kun rabat, fradrag og kompensation må være negative, og det skal stå i navnet.');
@@ -1375,6 +1430,7 @@ function tegnKolli() {
       '<td><input class="num w-20 k" data-f="b" aria-label="Bredde i cm, linje ' + (i + 1) + '" value="' + esc(k.b) + '"></td>' +
       '<td><input class="num w-20 k" data-f="h" aria-label="Højde i cm, linje ' + (i + 1) + '" value="' + esc(k.h) + '"></td>' +
       '<td><input class="num w-24 k" data-f="vaegt" aria-label="Vægt pr. stk. i kg, linje ' + (i + 1) + '" value="' + esc(k.vaegt) + '"></td>' +
+      '<td><input class="num w-16 k" data-f="stabel" aria-label="Maks. i højden, linje ' + (i + 1) + '" value="' + esc(k.stabel === undefined ? 1 : k.stabel) + '"></td>' +
       '<td class="num text-slate-300">' + fmt(m3, 4) + '</td>' +
       '<td><button class="sletKolli text-slate-500 hover:text-red-400 px-2" aria-label="Fjern kolli-linje ' + (i + 1) + '">✕</button></td></tr>';
   }).join('');
@@ -1429,7 +1485,9 @@ function tegnResultat() {
   vt += row('Volumen i alt', fmt(r.volumen, 4) + ' m³');
   vt += row('Faktisk bruttovægt', fmt(r.faktiskVaegt) + ' kg');
   vt += row('Volumenvægt (' + fmt(r.volumen, 4) + ' m³ × ' + fmt(num(s.faktor), 2) + ' kg/m³)', fmt(r.volumenVaegt) + ' kg');
-  vt += '<tr class="bg-blue-950/30"><td class="font-medium">Fragtpligtig vægt &mdash; ' + r.styrende + ' er størst</td><td class="num font-bold text-blue-300">' + fmt(r.fragtpligtig) + ' kg</td></tr>';
+  if (r.ladmeter > 0) vt += row('Ladmeter (gulvplads ÷ ' + fmt(r.bredde, 2) + ' m bredde)', fmt(r.ladmeter, 2) + ' ldm');
+  if (r.ldmFaktor > 0) vt += row('Ladmetervægt (' + fmt(r.ladmeter, 2) + ' ldm × ' + fmt(r.ldmFaktor, 0) + ' kg/ldm)', fmt(r.ldmVaegt) + ' kg');
+  vt += '<tr class="bg-blue-950/30"><td class="font-medium">Fragtpligtig vægt &mdash; ' + r.styrende + ' er størst' + (s.afrunding === '100kg' ? ', rundet op til hele 100 kg' : '') + '</td><td class="num font-bold text-blue-300">' + fmt(r.fragtpligtig) + ' kg</td></tr>';
   vt += row('Måleton (w/m)', fmt(r.maaleton, 3));
   vt += row('Stuvefaktor (m³ pr. ton)', r.faktiskVaegt > 0 ? fmt(r.volumen / (r.faktiskVaegt / 1000), 2) : '&ndash;');
   vt += '</tbody></table>';
@@ -1671,7 +1729,8 @@ function udregningTekst() {
   L.push('Volumen i alt: ' + fmt(r.volumen, 4) + ' m³');
   L.push('Faktisk bruttovægt: ' + fmt(r.faktiskVaegt) + ' kg');
   L.push('Volumenvægt: ' + fmt(r.volumen, 4) + ' m³ × ' + fmt(num(s.faktor), 2) + ' kg/m³ = ' + fmt(r.volumenVaegt) + ' kg');
-  L.push('Fragtpligtig vægt (den største af de to): ' + fmt(r.fragtpligtig) + ' kg');
+  if (r.ladmeter > 0) L.push('Ladmeter: ' + fmt(r.ladmeter, 2) + ' ldm' + (r.ldmFaktor > 0 ? ' × ' + fmt(r.ldmFaktor, 0) + ' kg/ldm = ' + fmt(r.ldmVaegt) + ' kg ladmetervægt' : ''));
+  L.push('Fragtpligtig vægt (den største' + (r.ldmFaktor > 0 ? ' af de tre' : ' af de to') + '): ' + fmt(r.fragtpligtig) + ' kg');
   L.push('Måleton (w/m): ' + fmt(r.maaleton, 3));
   L.push('');
   if (s.fragtType === 'trappe' && r.kandidater.length) {
@@ -1696,7 +1755,7 @@ function udregningTekst() {
   // kun de valutaer, der faktisk er brugt i beregningen
   const brugteV = Array.from(new Set([s.valutaFragt].concat(s.linjer.filter(l => l.aktiv && l.type !== 'pct').map(l => l.valuta)))).filter(v => v && v !== 'DKK');
   L.push('Forudsætninger: ' + (brugteV.length ? brugteV.map(v => '1 ' + v + ' = ' + fmt(num(r.kurs[v])) + ' DKK').join(', ') + '. ' : 'Alle beløb er i DKK. ') +
-    'Omregningsfaktor ' + fmt(num(s.faktor), 2) + ' kg pr. m³. Vægten rundes ' + (s.afrunding === 'kg' ? 'op til hele kg' : s.afrunding === 'halvkg' ? 'op til halve kg' : 'ikke') + '.');
+    'Omregningsfaktor ' + fmt(num(s.faktor), 2) + ' kg pr. m³. Vægten rundes ' + (s.afrunding === 'kg' ? 'op til hele kg' : s.afrunding === 'halvkg' ? 'op til halve kg' : s.afrunding === '100kg' ? 'op til påbegyndte 100 kg' : 'ikke') + '.');
   return L.join('\n');
 }
 
@@ -1944,12 +2003,27 @@ function byggFormler(r) {
       (s.afrunding === 'ingen' ? '' : ' (rundes op)')
   ], fmt(r.volumenVaegt, 2) + ' kg');
 
+  // 2b. ladmeter
+  if (r.ldmLinjer.length && (r.ldmFaktor > 0 || s.fragtType === 'ldm')) {
+    const l = r.ldmLinjer.map(x =>
+      fmt(x.antal, 0) + ' stk., maks. ' + fmt(x.stabel, 0) + ' i højden  =  ' + fmt(x.pladser, 0) + ' pladser × ' +
+      fmt(x.l / 100, 2) + ' × ' + fmt(x.b / 100, 2) + ' m  =  ' + fmt(x.m2, 3) + ' m²');
+    l.push('Gulvplads i alt ' + fmt(r.ladmeter * r.bredde, 3) + ' m² ÷ ' + fmt(r.bredde, 2) + ' m ladbredde  =  ' + fmt(r.ladmeter, 2) + ' ladmeter');
+    if (r.ldmFaktor > 0) l.push(fmt(r.ladmeter, 2) + ' ldm × ' + fmt(r.ldmFaktor, 0) + ' kg/ldm  =  ' + fmt(r.ldmVaegt, 2) + ' kg ladmetervægt');
+    t('2b. Ladmeter', l, fmt(r.ladmeter, 2) + ' ldm');
+  }
+
   // 3. fragtpligtig vaegt
+  const medLdm = r.ldmFaktor > 0;
   t('3. Fragtpligtig vægt', [
-    'Der betales for det største: den faktiske vægt eller volumenvægten',
-    'Faktisk vægt ' + fmt(r.faktiskVaegt) + ' kg  mod  volumenvægt ' + fmt(r.volumenVaegt, 2) + ' kg',
+    medLdm ? 'Der betales for det største: den faktiske vægt, volumenvægten eller ladmetervægten'
+      : 'Der betales for det største: den faktiske vægt eller volumenvægten',
+    'Faktisk vægt ' + fmt(r.faktiskVaegt) + ' kg  mod  volumenvægt ' + fmt(r.volumenVaegt, 2) + ' kg' +
+      (medLdm ? '  mod  ladmetervægt ' + fmt(r.ldmVaegt, 2) + ' kg' : ''),
     (r.faktiskVaegt <= 0 && r.volumenVaegt <= 0) ? 'Der er hverken indtastet vægt eller rumfang endnu'
-      : r.styrende === 'rumfanget' ? 'Rumfanget er størst, så det styrer prisen' : 'Vægten er størst, så den styrer prisen'
+      : r.styrende === 'ladmeteret' ? 'Ladmeteret er størst, så gulvpladsen styrer prisen'
+      : r.styrende === 'rumfanget' ? 'Rumfanget er størst, så det styrer prisen' : 'Vægten er størst, så den styrer prisen',
+    s.afrunding === '100kg' ? 'Påbegyndte 100 kg rundes op' : ''
   ], fmt(r.fragtpligtig) + ' kg');
 
   // 4. grundfragt
@@ -1964,6 +2038,12 @@ function byggFormler(r) {
     t('4. Grundfragt pr. w/m', [
       'Måleton = fragtpligtig vægt i ton = ' + fmt(r.fragtpligtig) + ' kg ÷ 1.000',
       fmt(r.maaleton, 3) + ' w/m × ' + fmt(num(s.wmSats), 2) + ' ' + s.valutaFragt + '/w/m'
+    ], fmt(r.grundfragtPrForsendelse, 2) + ' ' + s.valutaFragt);
+  } else if (s.fragtType === 'ldm') {
+    t('4. Grundfragt pr. ladmeter', [
+      'Beregnet ' + fmt(r.ladmeter, 2) + ' ladmeter' + (s.ldmOprund ? ', påbegyndt ladmeter tæller som helt = ' + fmt(Math.ceil(Math.round(r.ladmeter * 1e6) / 1e6), 0) : ''),
+      r.ldmMinRamt ? 'Under minimum på ' + fmt(num(s.ldmMin), 0) + ' ladmeter, så minimum gælder' : '',
+      fmt(r.ldmAfregnet, 2) + ' ldm × ' + fmt(num(s.ldmSats), 2) + ' ' + s.valutaFragt + '/ldm'
     ], fmt(r.grundfragtPrForsendelse, 2) + ' ' + s.valutaFragt);
   } else if (s.fragtType === 'trappe') {
     t('4. Valg af vægtklasse', ['Der er ikke indtastet nogen vægtklasser med en sats endnu'], fmt(r.grundfragtPrForsendelse, 2) + ' ' + s.valutaFragt);
@@ -2252,7 +2332,12 @@ function prosaEnkelt(r, navn) {
   }
   let p1 = (virk ? 'For ' + virk + ' er den' : 'Den') + ' samlede transportomkostning' + rute + ' på ' + fmt(r.total) + ' DKK' +
     (r.antal > 1 ? ' for ' + r.antal + ' forsendelser, altså ' + fmt(r.total / r.antal) + ' DKK pr. forsendelse' : '') + '. ';
-  if (r.faktiskVaegt > 0 && r.volumen > 0) {
+  if (s.fragtType === 'ldm') {
+    p1 += 'Godset vejer ' + fmtKg(r.faktiskVaegt) + ' kg og fylder ' + fmt(r.volumen, 3) + ' m³, men her er det gulvpladsen, der afregnes efter.';
+  } else if (r.styrende === 'ladmeteret') {
+    p1 += 'Fragtberegningsvægten er den højeste af faktisk vægt (' + fmtKg(r.faktiskVaegt) + ' kg), volumenvægt (' + fmtKg(r.volumenVaegt) +
+      ' kg) og ladmetervægt (' + fmtKg(r.ldmVaegt) + ' kg). Ladmetervægten er størst, så der afregnes efter ' + fmtKg(r.fragtpligtig) + ' kg.';
+  } else if (r.faktiskVaegt > 0 && r.volumen > 0) {
     if (r.volumenVaegt > r.faktiskVaegt) {
       p1 += 'Godset vejer fysisk ' + fmtKg(r.faktiskVaegt) + ' kg, men fordi det fylder ' + fmt(r.volumen, 4) +
         ' m³, bliver volumenvægten ' + fmtKg(r.volumenVaegt) +
@@ -2293,6 +2378,15 @@ function prosaEnkelt(r, navn) {
       fmt(num(s.wmSats) * r.maaleton) + ' ' + val + ' pr. forsendelse.');
   } else if (s.fragtType === 'fast') {
     af.push('Grundfragten er en fast pris på ' + fmt(num(s.fastFragt)) + ' ' + val + ', uafhængigt af vægt og rumfang.');
+  } else if (s.fragtType === 'ldm') {
+    af.push('Her afregnes efter ladmeter, altså hvor meget af lastbilens gulv godset optager. Godset fylder ' + fmt(r.ladmeter, 2) +
+      ' ladmeter' + (s.ldmOprund ? ', og da påbegyndte ladmeter tæller som hele, betales der for ' + fmt(Math.ceil(Math.round(r.ladmeter * 1e6) / 1e6), 0) : '') +
+      (r.ldmMinRamt ? '. Det er under tilbuddets minimum, så der betales for ' + fmt(num(s.ldmMin), 0) + ' ladmeter' : '') +
+      '. Med ' + fmt(num(s.ldmSats), 2) + ' ' + val + ' pr. ladmeter udgør grundfragten ' + fmt(r.grundfragtPrForsendelse) + ' ' + val + ' pr. forsendelse.');
+  }
+  if (r.styrende === 'ladmeteret') {
+    af.push('Det er gulvpladsen og ikke vægten, der styrer prisen. Godset vejer ' + fmtKg(r.faktiskVaegt) + ' kg, men optager ' + fmt(r.ladmeter, 2) +
+      ' ladmeter, som med ' + fmt(r.ldmFaktor, 0) + ' kg pr. ladmeter svarer til ' + fmtKg(r.ldmVaegt) + ' kg. Gods, der ikke kan stables, bliver derfor dyrt at sende som stykgods.');
   }
 
   // 3. tillaeg og omregning
@@ -2317,7 +2411,10 @@ function prosaEnkelt(r, navn) {
   if (r.faktiskVaegt > 0) {
     let p4 = 'Prisen svarer til ' + fmt(r.total / (r.faktiskVaegt * r.antal)) + ' DKK pr. kg faktisk gods' +
       (r.volumen > 0 ? ' og ' + fmt(r.total / (r.volumen * r.antal)) + ' DKK pr. m³' : '') + '. ';
-    if (r.volumenVaegt > r.faktiskVaegt) {
+    if (s.fragtType === 'ldm' || r.styrende === 'ladmeteret') {
+      p4 += 'Her er det gulvpladsen, der koster. Kan mere af godset stables, eller kan det samles med andet gods på samme ladmeter, ' +
+        'falder prisen. Ellers kan en hel trailer betale sig, når godset alligevel fylder en stor del af gulvet.';
+    } else if (r.volumenVaegt > r.faktiskVaegt) {
       p4 += 'Transporten er dermed forholdsvis dyr i forhold til godsets faktiske vægt, fordi det fylder meget. ' +
         'En reduktion af emballagens rumfang eller en bedre udnyttelse af kasserne vil derfor betyde mere for ' +
         'transportomkostningen end en tilsvarende reduktion i den faktiske vægt.';
@@ -2582,6 +2679,19 @@ function fyldFormular() {
   $('#brugBreakpoint').checked = s.brugBreakpoint;
   $('#wmSats').value = s.wmSats;
   $('#fastFragt').value = s.fastFragt;
+  // ældre gemte cases har ikke ladmeter-felterne
+  if (s.ldmFaktor === undefined) s.ldmFaktor = 0;
+  if (s.ladBredde === undefined) s.ladBredde = 2.4;
+  if (s.lastHoejde === undefined) s.lastHoejde = 265;
+  if (s.ldmSats === undefined) s.ldmSats = 0;
+  if (s.ldmMin === undefined) s.ldmMin = 0;
+  if (s.ldmOprund === undefined) s.ldmOprund = true;
+  $('#ldmFaktor').value = s.ldmFaktor;
+  $('#ladBredde').value = fmt(num(s.ladBredde), 2);
+  $('#lastHoejde').value = s.lastHoejde;
+  $('#ldmSats').value = s.ldmSats;
+  $('#ldmMin').value = s.ldmMin;
+  $('#ldmOprund').checked = s.ldmOprund;
   $('#tillaegBasis').value = s.tillaegBasis;
   tegnIncoterm();
   $('#transportTid').value = s.transportTid;
@@ -2605,6 +2715,8 @@ function visFragtBoks() {
   $('#trappeBoks').classList.toggle('hidden', state.fragtType !== 'trappe');
   $('#wmBoks').classList.toggle('hidden', state.fragtType !== 'wm');
   $('#fastBoks').classList.toggle('hidden', state.fragtType !== 'fast');
+  $('#ldmBoks').classList.toggle('hidden', state.fragtType !== 'ldm');
+  $('#ldmBoks').classList.toggle('flex', state.fragtType === 'ldm');
 }
 
 // ============================================================
@@ -4410,7 +4522,7 @@ function bind() {
   });
 
   const simple = ['caseNavn', 'virksomhed', 'antalForsendelser', 'volumenDirekte', 'antalKolliDirekte', 'vaegtTotal', 'vareVaerdi',
-    'faktor', 'minFragt', 'wmSats', 'fastFragt', 'transportTid', 'frekvens', 'paalidelighed', 'afstand', 'co2Faktor', 'rente'];
+    'faktor', 'minFragt', 'wmSats', 'fastFragt', 'ldmFaktor', 'ladBredde', 'lastHoejde', 'ldmSats', 'ldmMin', 'transportTid', 'frekvens', 'paalidelighed', 'afstand', 'co2Faktor', 'rente'];
   simple.forEach(id => $('#' + id).addEventListener('input', e => { state[id] = e.target.value; tegnResultat(); }));
 
   ['vaegtKilde', 'afrunding', 'valutaFragt', 'tillaegBasis'].forEach(id =>
@@ -4469,6 +4581,7 @@ function bind() {
 
   $('#fragtType').addEventListener('change', e => { state.fragtType = e.target.value; visFragtBoks(); tegnResultat(); });
   $('#brugBreakpoint').addEventListener('change', e => { state.brugBreakpoint = e.target.checked; tegnResultat(); });
+  $('#ldmOprund').addEventListener('change', e => { state.ldmOprund = e.target.checked; tegnResultat(); });
 
   $$('input[name=inputType]').forEach(r => r.addEventListener('change', e => { state.inputType = e.target.value; visInputType(); tegnResultat(); }));
 
@@ -4479,7 +4592,7 @@ function bind() {
     state.kolli[i][inp.dataset.f] = inp.value;
     if (inp.dataset.f === 'antal') state.kolliAntalUkendt = false;   // brugeren har selv sat antallet
     const k = state.kolli[i];
-    tr.children[5].textContent = fmt(num(k.antal) * (num(k.l) * num(k.b) * num(k.h)) / 1000000, 4);
+    tr.children[6].textContent = fmt(num(k.antal) * (num(k.l) * num(k.b) * num(k.h)) / 1000000, 4);
     tegnResultat();
   });
   $('#kolliRows').addEventListener('click', e => {
