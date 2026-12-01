@@ -1160,7 +1160,7 @@ function forudsaetninger(s, r) {
   }
   if (s.linjer.some(l => l.aktiv && l.type === 'thc') && r.faktiskVaegt <= 0) f.push('THC er beregnet efter rumfanget, fordi vægten ikke er oplyst');
   if (r.faktiskVaegt <= 0 && r.volumen > 0 && s.fragtType !== 'fast') f.push('den fragtpligtige vægt bygger alene på rumfanget, fordi vægten ikke er oplyst');
-  if (r.volumen > 0 && r.faktiskVaegt > 0) {
+  if (r.volumen > 0 && r.faktiskVaegt > 0 && s.fragtType !== 'fast') {
     f.push(s.mode === 'luft' ? 'volumenvægten er beregnet med 1 ton = 6 m³, altså ' + fmt(num(s.faktor), 2) + ' kg pr. m³'
                              : 'omregningsfaktoren er ' + fmt(num(s.faktor), 2) + ' kg pr. m³');
   }
@@ -2605,7 +2605,11 @@ function prosaFlere(arr, billigst, rest, dyrest, kort) {
   state = JSON.parse(JSON.stringify(billigst.state));
   const rb = beregn();
   let p3 = '';
-  if (rb.volumenVaegt > rb.faktiskVaegt && rb.faktiskVaegt > 0) {
+  if (billigst.state.fragtType === 'fast') {
+    p3 = 'I den billigste løsning er prisen fast pr. tur, så vægt og rumfang ændrer ikke prisen, så længe godset kan være i traileren. ';
+  } else if (billigst.state.fragtType === 'ldm' || rb.styrende === 'ladmeteret') {
+    p3 = 'I den billigste løsning er det gulvpladsen, der koster, fordi godset betales efter ladmeter. ';
+  } else if (rb.volumenVaegt > rb.faktiskVaegt && rb.faktiskVaegt > 0) {
     p3 = 'I den billigste løsning styres prisen af rumfanget, ikke af vægten. Der betales for ' +
       fmtKg(rb.volumenVaegt - rb.faktiskVaegt) + ' kg luft, og bedre pakning vil derfor betyde mere end en forhandling om raten. ';
   }
@@ -2656,7 +2660,8 @@ function prosaFlere(arr, billigst, rest, dyrest, kort) {
           ' er der ikke garanti for, at den holder, og leveringen kan blive forsinket. '
         : 'Transporttiden er den samme for mulighederne, så den kan ikke bruges til at skille dem ad. ';
     } else {
-      p5 += kort(h.navn) + ' er hurtigst med ' + fmt(num(h.tid), 0) + ' dage mod ' + fmt(num(l.tid), 0) + ' dage for den langsomste, og binder derfor mindst kapital undervejs. ';
+      const hurtige = medTid.filter(x => num(x.tid) === num(h.tid));
+      p5 += (hurtige.length > 1 ? listeMedOg(hurtige.map(x => kort(x.navn))) + ' er hurtigst' : kort(h.navn) + ' er hurtigst') + ' med ' + fmt(num(h.tid), 0) + ' dage mod ' + fmt(num(l.tid), 0) + ' dage for den langsomste, og binder derfor mindst kapital undervejs. ';
     }
   }
   const erSamlegods = x => x.state && x.state.mode === 'soe' && x.state.fragtType === 'wm';
@@ -4091,7 +4096,7 @@ function tegnTjekliste() {
   const punkter = [
     { navn: 'Rumfang eller mål på kolli', ok: har('kolli') || har('volumen') || har('maengde') || har('container'),
       note: 'Uden rumfang kan volumenvægten ikke kontrolleres.' },
-    { navn: 'Vægt', ok: har('vaegt'), note: 'Uden vægt hviler den fragtpligtige vægt alene på rumfanget, og gebyrer pr. 100 kg bliver 0.' },
+    { navn: 'Vægt', ok: har('vaegt') || har('vaegtPrKolli') || fund.some(f => f.type === 'kolli' && f.data && num(f.data.vaegt) > 0), note: 'Uden vægt hviler den fragtpligtige vægt alene på rumfanget, og gebyrer pr. 100 kg bliver 0.' },
     { navn: 'Grundfragt', ok: har('tiers') || har('wmFragt') || har('fastFragt'),
       note: 'Selve fragtprisen er ikke fundet. Skriv den ind under punkt D.' },
     { navn: 'Valutakurs', ok: har('kurs') || !fund.some(f => f.data && f.data.valuta && f.data.valuta !== 'DKK'),
@@ -4126,6 +4131,8 @@ function fundKort(f) {
 
 function tegnFund() {
   $('#fundAntal').textContent = fund.length + ' fund';
+  const vaBtn = $('#vaelgAlle');
+  if (vaBtn) vaBtn.textContent = (fund.length && fund.every(f => f.valgt)) ? 'Fravælg alle' : 'Vælg alle';
   tegnAiAnbefaling();
   tegnDelspoergsmaal();
   tegnOpdeling();
