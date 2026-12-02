@@ -405,8 +405,8 @@
       <div>
         <div class="text-xs text-slate-400 mb-1">Tillæg pr. kg beregnes af</div>
         <select id="tillaegBasis" class="text-sm">
+          <option value="afregnet">Den vægt der afregnes (standard)</option>
           <option value="fragtpligtig">Fragtpligtig vægt</option>
-          <option value="afregnet">Den vægt der afregnes</option>
         </select>
       </div>
     </div>
@@ -934,7 +934,7 @@ function tomState() {
     tiers: [{ fra: 0, sats: 0 }], minFragt: 0, brugBreakpoint: true,
     wmSats: 0, fastFragt: 0,
     ldmFaktor: 0, ladBredde: 2.4, lastHoejde: 265, ldmSats: 0, ldmMin: 0, ldmOprund: true,
-    tillaegBasis: 'fragtpligtig', linjer: [],
+    tillaegBasis: 'afregnet', linjer: [],
     virksomhed: '', virksomhedKandidater: [],
     incoterm: '', incotermSted: '', incotermVersion: '',
     transportTid: 0, frekvens: 0, paalidelighed: 3, afstand: 0, co2Faktor: 500, rente: 8,
@@ -1320,7 +1320,19 @@ function beregn() {
       kandidater.push({ vaegt: v, sats: num(t.sats), fra: num(t.fra), belob: v * num(t.sats), egen: false });
     });
     if (kandidater.length) {
-      valgt = s.brugBreakpoint ? kandidater.reduce((a, b) => b.belob < a.belob ? b : a) : (kandidater.find(k => k.egen) || kandidater[0]);
+      // Regnes tillæg pr. kg af den afregnede vægt, koster en højere vægtklasse også mere i tillæg.
+      // Derfor sammenlignes den samlede pris (fragt + tillæg pr. kg) i DKK, ikke kun fragten.
+      const totalDKK = k => {
+        let t = k.belob * (kurs[s.valutaFragt] || 0);
+        if (s.tillaegBasis === 'afregnet') s.linjer.forEach(l => {
+          if (!l.aktiv) return;
+          if (l.type === 'kg') t += num(l.sats) * k.vaegt * (kurs[l.valuta] || 0);
+          if (l.type === 'kg100') t += num(l.sats) * k.vaegt / 100 * (kurs[l.valuta] || 0);
+        });
+        return t;
+      };
+      kandidater.forEach(k => { k.totalDKK = totalDKK(k); });
+      valgt = s.brugBreakpoint ? kandidater.reduce((a, b) => b.totalDKK < a.totalDKK ? b : a) : (kandidater.find(k => k.egen) || kandidater[0]);
       afregnetVaegt = valgt.vaegt;
       fragtForklaring = fmt(valgt.vaegt) + ' kg × ' + fmt(valgt.sats, 2) + ' ' + s.valutaFragt + '/kg (klasse Q' + fmt(valgt.fra, 0) + ')';
     }
@@ -1770,7 +1782,8 @@ function tegnVurdering(r) {
 
   if (state.fragtType === 'trappe' && r.valgt && !r.valgt.egen) {
     const egen = r.kandidater.find(x => x.egen);
-    add('ok', 'Break-pointet er udnyttet. Fragten beregnes som ' + fmt(r.valgt.vaegt) + ' kg i stedet for ' + fmt(r.fragtpligtig) + ' kg' + (egen ? ', hvilket sparer ' + fmt(egen.belob - r.valgt.belob) + ' ' + state.valutaFragt : '') + '. Husk at skrive begrundelsen ind i din besvarelse — det er ikke selvindlysende for læseren.');
+    add('ok', 'Break-pointet er udnyttet. Fragten beregnes som ' + fmt(r.valgt.vaegt) + ' kg i stedet for ' + fmt(r.fragtpligtig) + ' kg' + (egen ? ', hvilket sparer ' + fmt(egen.belob - r.valgt.belob) + ' ' + state.valutaFragt + ' på fragten' : '') +
+      (state.tillaegBasis === 'afregnet' && egen && egen.totalDKK > r.valgt.totalDKK ? '. Tillæg pr. kg regnes også af ' + fmt(r.valgt.vaegt) + ' kg, og det er stadig ' + fmt(egen.totalDKK - r.valgt.totalDKK) + ' DKK billigere samlet' : '') + '. Husk at skrive begrundelsen ind i din besvarelse — det er ikke selvindlysende for læseren.');
   }
   if (state.fragtType === 'trappe' && !state.brugBreakpoint && r.kandidater.length > 1) {
     const bedst = r.kandidater.reduce((a, b) => b.belob < a.belob ? b : a);
@@ -2490,7 +2503,11 @@ function prosaEnkelt(r, navn) {
         ' til ' + fmt(egen.sats, 2) + ' ' + val + '/kg, hvilket giver ' + fmt(egen.belob) + ' ' + val +
         '. Det er imidlertid billigere at beregne fragten som ' + fmtKg(r.valgt.vaegt) + ' kg efter Q' + fmt(r.valgt.fra, 0) + '-raten på ' +
         fmt(r.valgt.sats, 2) + ' ' + val + '/kg, som giver ' + fmt(r.valgt.belob) + ' ' + val +
-        '. Dermed spares ' + fmt(egen.belob - r.valgt.belob) + ' ' + val + '.';
+        '. Dermed spares ' + fmt(egen.belob - r.valgt.belob) + ' ' + val + ' på selve fragten.' +
+        (state.tillaegBasis === 'afregnet' && egen.totalDKK > r.valgt.totalDKK + 0.005 && Math.abs((egen.totalDKK - egen.belob * r.kurs[val]) - (r.valgt.totalDKK - r.valgt.belob * r.kurs[val])) > 0.005
+          ? ' Når fragten betales for ' + fmtKg(r.valgt.vaegt) + ' kg, er det også fragtberegningsvægten, så tillæg pr. kg regnes af ' + fmtKg(r.valgt.vaegt) +
+            ' kg. Selv med de højere tillæg er det ' + fmt(egen.totalDKK - r.valgt.totalDKK) + ' DKK billigere i fragt og tillæg pr. kg.'
+          : '');
     } else if (r.minRamt) {
       p2 = 'Forsendelsen er så lille, at den beregnede fragt falder under minimumssatsen. Der afregnes derfor efter minimumssatsen på ' +
         fmt(num(s.minFragt)) + ' ' + val + '.';
