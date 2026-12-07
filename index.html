@@ -1407,7 +1407,16 @@ function beregn() {
   const kapitalbinding = vareVaerdi * (num(s.rente) / 100) * (num(s.transportTid) / 365);
   const co2 = (faktiskVaegt / 1000) * num(s.afstand) * num(s.co2Faktor) / 1000 * antal; // kg CO2
 
-  return { volumen, faktiskVaegt, volumenVaegt, fragtpligtig, styrende, maaleton, antalKolli, antal,
+  // Ved break-point: hvad havde hele regningen kostet uden? Med alle poster, også forsikring og
+  // procenttillæg, så besparelsen passer med en håndberegning af begge totaler.
+  let totalUdenBreakpoint = null;
+  if (s.fragtType === 'trappe' && s.brugBreakpoint && valgt && !valgt.egen && kandidater.some(k => k.egen)) {
+    const gemt = state;
+    state = Object.assign({}, s, { brugBreakpoint: false });
+    try { totalUdenBreakpoint = beregn().total; } finally { state = gemt; }
+  }
+
+  return { totalUdenBreakpoint, volumen, faktiskVaegt, volumenVaegt, fragtpligtig, styrende, maaleton, antalKolli, antal,
            ladmeter, ldmVaegt, ldmFaktor, ldmLinjer, bredde, ldmAfregnet, ldmMinRamt,
            kandidater, valgt, minRamt, grundfragtOrig, grundfragtDKK, grundfragtPrForsendelse, fragtForklaring,
            poster, tillaegDKK, total, basisVaegt, afregnetVaegt, kurs, vareVaerdi, kapitalbinding, co2 };
@@ -1783,7 +1792,8 @@ function tegnVurdering(r) {
   if (state.fragtType === 'trappe' && r.valgt && !r.valgt.egen) {
     const egen = r.kandidater.find(x => x.egen);
     add('ok', 'Break-pointet er udnyttet. Fragten beregnes som ' + fmt(r.valgt.vaegt) + ' kg i stedet for ' + fmt(r.fragtpligtig) + ' kg' + (egen ? ', hvilket sparer ' + fmt(egen.belob - r.valgt.belob) + ' ' + state.valutaFragt + ' på fragten' : '') +
-      (state.tillaegBasis === 'afregnet' && egen && egen.totalDKK > r.valgt.totalDKK ? '. Tillæg pr. kg regnes også af ' + fmt(r.valgt.vaegt) + ' kg, og det er stadig ' + fmt(egen.totalDKK - r.valgt.totalDKK) + ' DKK billigere samlet' : '') + '. Husk at skrive begrundelsen ind i din besvarelse — det er ikke selvindlysende for læseren.');
+      (state.tillaegBasis === 'afregnet' && egen && egen.totalDKK > r.valgt.totalDKK ? '. Tillæg pr. kg regnes også af ' + fmt(r.valgt.vaegt) + ' kg' : '') +
+      (r.totalUdenBreakpoint != null && r.totalUdenBreakpoint > r.total ? '. Samlet koster det ' + fmt(r.total) + ' DKK mod ' + fmt(r.totalUdenBreakpoint) + ' DKK uden break-point, altså ' + fmt(r.totalUdenBreakpoint - r.total) + ' DKK billigere med alle poster' : '') + '. Husk at skrive begrundelsen ind i din besvarelse — det er ikke selvindlysende for læseren.');
   }
   if (state.fragtType === 'trappe' && !state.brugBreakpoint && r.kandidater.length > 1) {
     const bedst = r.kandidater.reduce((a, b) => b.belob < a.belob ? b : a);
@@ -2061,7 +2071,12 @@ function gemDenneCase(navn) {
     fund: fund,
     afsnit: afsnitListe,
     opdeling: opdelingTilstand,
-    scenarier: hentScenarier()
+    scenarier: hentScenarier(),
+    // en case delt i bilag/delspørgsmål: gem listen og hvilket bilag der er valgt, ellers er bilagene væk, når casen åbnes igen
+    delsp: delspoergsmaalTekster,
+    delspPraeamb: delspoergsmaalPraeamb,
+    delspFuld: delspoergsmaalFuld.slice(0, MAX_TEKST),
+    delspValgt: valgtDelspoergsmaal
   };
   if (findes >= 0) arr[findes] = post; else arr.push(post);
   if (!skrivGemteCases(arr)) return;
@@ -2077,19 +2092,25 @@ function aabnGemtCase(i) {
   if (!c) return;
   if ((fund.length || hentScenarier().length) && !confirm('Åbn ' + c.navn + '? Det du arbejder på nu bliver erstattet.')) return;
   samletTekst = c.tekst || '';
-  aiFuldCaseTekst = c.tekst || '';
   fund = c.fund || [];
   afsnitListe = c.afsnit || [];
   opdelingTilstand = c.opdeling || 'auto';
-  delspoergsmaalTekster = []; valgtDelspoergsmaal = -1;
-  aktivCase = (c.scenarier || []).length ? ((c.scenarier[0] || {}).case || '') : (caseNavnFraFiler() || '');
+  delspoergsmaalTekster = Array.isArray(c.delsp) ? c.delsp : [];
+  delspoergsmaalPraeamb = c.delspPraeamb || '';
+  delspoergsmaalFuld = c.delspFuld || '';
+  valgtDelspoergsmaal = (delspoergsmaalTekster.length && typeof c.delspValgt === 'number' && c.delspValgt < delspoergsmaalTekster.length) ? c.delspValgt : -1;
+  aiFuldCaseTekst = delspoergsmaalFuld || c.tekst || '';
+  const valgtTitel = valgtDelspoergsmaal >= 0 ? delspoergsmaalTekster[valgtDelspoergsmaal].titel : '';
+  aktivCase = valgtTitel && (c.scenarier || []).some(x => x.case === valgtTitel) ? valgtTitel
+    : (c.scenarier || []).length ? ((c.scenarier[0] || {}).case || '') : (caseNavnFraFiler() || '');
   gemScenarier(c.scenarier || []);
   $('#filListe').innerHTML = '<div class="text-slate-300 text-sm">Hentet fra gemte cases: ' + esc(c.navn) +
     (c.afkortet ? ' <span class="text-amber-300 text-[11px]">(teksten var for lang og blev afkortet, da den blev gemt)</span>' : '') + '</div>';
   $('#tekstDump').textContent = samletTekst.slice(0, 60000);
   tegnFund();
   const sc = c.scenarier || [];
-  if (sc.length) { state = JSON.parse(JSON.stringify(sc[0].state)); fyldFormular(); }
+  const forsteSc = sc.find(x => x.case === aktivCase) || sc[0];
+  if (forsteSc) { state = JSON.parse(JSON.stringify(forsteSc.state)); fyldFormular(); }
   tegnSammenlign();
   tegnGemteCases();
 }
@@ -2507,6 +2528,9 @@ function prosaEnkelt(r, navn) {
         (state.tillaegBasis === 'afregnet' && egen.totalDKK > r.valgt.totalDKK + 0.005 && Math.abs((egen.totalDKK - egen.belob * r.kurs[val]) - (r.valgt.totalDKK - r.valgt.belob * r.kurs[val])) > 0.005
           ? ' Når fragten betales for ' + fmtKg(r.valgt.vaegt) + ' kg, er det også fragtberegningsvægten, så tillæg pr. kg regnes af ' + fmtKg(r.valgt.vaegt) +
             ' kg. Selv med de højere tillæg er det ' + fmt(egen.totalDKK - r.valgt.totalDKK) + ' DKK billigere i fragt og tillæg pr. kg.'
+          : '') +
+        (r.totalUdenBreakpoint != null && r.totalUdenBreakpoint > r.total
+          ? ' Med alle poster koster forsendelsen ' + fmt(r.total) + ' DKK mod ' + fmt(r.totalUdenBreakpoint) + ' DKK uden break-point, så den samlede besparelse er ' + fmt(r.totalUdenBreakpoint - r.total) + ' DKK.'
           : '');
     } else if (r.minRamt) {
       p2 = 'Forsendelsen er så lille, at den beregnede fragt falder under minimumssatsen. Der afregnes derfor efter minimumssatsen på ' +
