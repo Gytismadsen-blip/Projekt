@@ -1773,8 +1773,9 @@ function tegnVurdering(r) {
   const store = (state.valutaer || []).filter(v => num(v.kurs) > 50);
   if (store.length) add('advarsel', 'Kursen for ' + store.map(v => String(v.kode).toUpperCase()).join(' og ') + ' ser ud til at være angivet pr. 100 enheder. Kurs 745,00 betyder 7,45 DKK pr. euro. Skriv kursen pr. 1 enhed.');
 
-  if (r.volumen <= 0) add('info', 'Der er ikke indtastet et rumfang. Uden mål kan volumenvægten ikke kontrolleres, og du risikerer at regne med en for lav fragtpligtig vægt.');
-  if (r.faktiskVaegt <= 0) {
+  const kunFastPris = state.fragtType === 'fast' && !state.linjer.some(l => l.aktiv && (l.type === 'kg' || l.type === 'kg100' || l.type === 'thc'));
+  if (r.volumen <= 0 && !kunFastPris) add('info', 'Der er ikke indtastet et rumfang. Uden mål kan volumenvægten ikke kontrolleres, og du risikerer at regne med en for lav fragtpligtig vægt.');
+  if (r.faktiskVaegt <= 0 && !kunFastPris) {
     const vaegtLinjer = state.linjer.filter(l => l.aktiv && (l.type === 'kg' || l.type === 'kg100' || l.type === 'thc'));
     add(vaegtLinjer.length || state.fragtType === 'trappe' ? 'advarsel' : 'info',
       'Der er ikke indtastet en vægt, så den fragtpligtige vægt hviler alene på rumfanget.' +
@@ -2647,7 +2648,9 @@ function prosaFlere(arr, billigst, rest, dyrest, kort) {
   const rb = beregn();
   let p3 = '';
   if (billigst.state.fragtType === 'fast') {
-    p3 = 'I den billigste løsning er prisen fast pr. tur, så vægt og rumfang ændrer ikke prisen, så længe godset kan være i traileren. ';
+    const enhed = /^(soe|bane)/.test(billigst.state.mode || '') ? 'container' : 'trailer';
+    p3 = 'I den billigste løsning er prisen fast pr. ' + (enhed === 'container' ? 'container' : 'tur') + ', så vægt og rumfang ændrer ikke prisen, så længe godset kan være i ' + (enhed === 'container' ? 'containeren' : 'traileren') + '. ' +
+      (num(billigst.state.fyldningsgrad) > 0 && num(billigst.state.fyldningsgrad) < 100 ? 'Men containerne er kun ' + fmt(num(billigst.state.fyldningsgrad), 0) + ' % fyldte, så der betales for luft. ' : '');
   } else if (billigst.state.fragtType === 'ldm' || rb.styrende === 'ladmeteret') {
     p3 = 'I den billigste løsning er det gulvpladsen, der koster, fordi godset betales efter ladmeter. ';
   } else if (rb.volumenVaegt > rb.faktiskVaegt && rb.faktiskVaegt > 0) {
@@ -2807,6 +2810,18 @@ function lavForslag(arr) {
         tekst: 'Fordi ' + fordi + '. Stykgods betaler sig bedst for små, tunge og stabelbare forsendelser.',
         regel: 'Ladmetervægten styrer fragtberegningsvægten (højeste af de tre).' });
     }
+  });
+
+  // 1b. halvfyldte containere: med fulde containere skal der bruges faerre
+  L.filter(y => num(y.s.fyldningsgrad) > 0 && num(y.s.fyldningsgrad) < 95 && y.s.fragtType === 'fast' && num(y.s.antalForsendelser) > 1).forEach(y => {
+    const n = num(y.s.antalForsendelser), pct = num(y.s.fyldningsgrad);
+    const fulde = Math.ceil(n * pct / 100 - 1e-9);
+    if (fulde >= n) return;
+    const prStk = y.r.total / n;
+    F.push({ titel: 'Fyld containerne helt i ' + navnAf(y),
+      tekst: 'Containerne er kun ' + fmt(pct, 0) + ' % fyldte. Var de fulde, kunne de ' + n + ' containere klares med ca. ' + fulde + ' (' + n + ' × ' + fmt(pct, 0) + ' % = ' + fmt(n * pct / 100, 1) +
+        ', rundet op). Det sparer ' + (n - fulde) + ' × ' + fmt(prStk) + ' DKK = ' + fmt((n - fulde) * prStk) + ' DKK. Det kræver, at leverandøren først sender, når containeren er fuld, og at I deler prognoser med leverandøren, så varerne ikke kommer for sent.',
+      regel: 'Antal fulde containere = antal i dag × fyldningsgrad, rundet op. Besparelse = sparede containere × pris pr. container.' });
   });
 
   // 2. ledig plads i en hel trailer
@@ -3087,6 +3102,7 @@ function vaelgDelspoergsmaal(i) {
         kilde: 'forslag fra hele filen: ' + kand.join(', '), data: { navn: kand[0], kandidater: kand } });
     }
   }
+  kursFraHeleFilen(res, delspoergsmaalFuld);
   tilfoejFund(res, d.titel);
   $('#tekstDump').textContent = samletTekst.slice(0, 60000);
   tegnDelspoergsmaal();
@@ -3462,8 +3478,96 @@ function normaliserTaltekst(tekst) {
   return t;
 }
 
+// En oversigtstabel over transportløsninger, fx "Bilag 6: Transportdata" med kolonnerne
+// Løsning / Anvendelse / Mængde / Pris / Transporttid / Øvrigt. Tabellen står i en PDF som
+// løse ord, så de almindelige søgemønstre blander rækkerne sammen (fx "ugentligt" fra
+// jernbanens afgange som om forsendelsen gentages). Her læses container-rækkerne for sig:
+// søfragt (med vejtransport fra havnen) og jernbane bliver hver sin mulighed pr. container.
+function findTransportTabel(t) {
+  const fl = t.replace(/\s+/g, ' ');
+  const TAL = '(\\d[\\d.]*(?:,\\d+)?)';
+  const CONT = "(?:20|40|45)\\s*['’\"]?\\s*(?:HC|DC|GP|fod|ft)?";
+  if (!/s(?:ø|oe)fragt/i.test(fl) || !/pr\.?\s*container/i.test(fl) || !/transporttid/i.test(fl)) return null;
+  if (!/\bl(?:ø|oe)sning\b/i.test(fl) || !/\bpris\b/i.test(fl)) return null;
+  const seaM = new RegExp('(S(?:ø|oe)fragt[\\s\\S]{0,140}?)\\s(\\d{1,5})\\s*x\\s*' + CONT + '\\s+' + TAL +
+    '\\s*(USD|EUR|DKK|kr)\\.?\\s*pr\\.?\\s*container(?:\\s*\\+\\s*([^0-9+]{0,30}?)' + TAL + '\\s*(?:kr|DKK)\\.?)?\\s*(\\d{1,3})\\s*[-–]\\s*(\\d{1,3})\\s*dage', 'i').exec(fl);
+  if (!seaM) return null;
+  const rens = s => String(s || '').replace(/\s+(?:Import|Eksport|Ikke anvendt|Forhandlere|Reservedele|B2C)\b[\s\S]*$/i, '').replace(/\s*[-–]\s*$/, '').trim();
+  const valuta = v => /^kr$/i.test(v) ? 'DKK' : v.toUpperCase();
+  const F = [];
+  const add = (afsnit, type, label, vaerdi, kilde, data, ekstra) =>
+    F.push(Object.assign({ id: uid(), valgt: true, pos: -1, afsnit: afsnit, type: type, label: label, vaerdi: vaerdi, kilde: String(kilde).trim(), data: data }, ekstra || {}));
+
+  const antal = parseInt(seaM[2], 10);
+  const seaNavn = rens(seaM[1]);
+  const seaVal = valuta(seaM[4]);
+  const seaSats = num(seaM[3]);
+
+  // vejtransport fra havnen til lageret hører til søfragten
+  const vejM = new RegExp('Vejtransport,?\\s*([\\s\\S]{0,80}?)\\s(\\d{1,5})\\s*containere\\s+' + TAL + '\\s*(?:kr|DKK)\\.?\\s*pr\\.?\\s*container(?:\\s*(\\d{1,3})\\s*dag)?', 'i').exec(fl);
+  const railM = new RegExp('(Jernbane[\\s\\S]{0,120}?)\\s' + TAL + '\\s*(USD|EUR|DKK)\\s*pr\\.?\\s*(?:' + CONT + '|container)\\s*\\+\\s*' + TAL +
+    '\\s*(?:kr|DKK)\\.?\\s*(vejtransport|lastbil|kørsel)([\\s\\S]{0,40}?)\\s(\\d{1,3})\\s*[-–]\\s*(\\d{1,3})\\s*dage', 'i').exec(fl);
+  const fler = !!railM;
+  const A = fler ? 1 : 0;
+
+  add(0, 'antalForsendelser', 'Antal containere om året', antal + ' containere', seaM[2] + ' x ' + (seaM[0].match(new RegExp(CONT, 'i')) || [''])[0], { antal: antal });
+  const vvM = new RegExp('indk(?:ø|oe)bsv(?:æ|ae)rdi\\s*pr\\.?\\s*container\\s*' + TAL + '\\s*(?:kr|DKK)', 'i').exec(fl);
+  if (vvM) add(0, 'vareVaerdi', 'Vareværdi pr. container', fmt(num(vvM[1])) + ' DKK', vvM[0], { vaerdi: num(vvM[1]) });
+
+  add(A, 'mode', 'Transportform', 'Søfragt', seaNavn, { mode: 'soe' });
+  add(A, 'fastFragt', 'Søfragt pr. container', fmt(seaSats) + ' ' + seaVal, seaM[3] + ' ' + seaM[4] + ' pr. container', { sats: seaSats, valuta: seaVal, prContainer: true });
+  if (seaM[6]) {
+    const navnL = (seaM[5] || '').replace(/omk\.?\s*$/i, 'omkostninger').trim() || 'Lokale omkostninger';
+    const navn = navnL.charAt(0).toUpperCase() + navnL.slice(1);
+    add(A, 'linje', navn, fmt(num(seaM[6])) + ' DKK pr. container', '+ ' + (seaM[5] || '') + seaM[6] + ' kr.', { navn: navn, type: 'fast', valuta: 'DKK', sats: num(seaM[6]) });
+  }
+  let seaTid = parseInt(seaM[8], 10);
+  if (vejM) {
+    const navn = 'Vejtransport ' + rens(vejM[1]);
+    add(A, 'linje', navn, fmt(num(vejM[3])) + ' DKK pr. container', vejM[0], { navn: navn, type: 'fast', valuta: 'DKK', sats: num(vejM[3]) });
+    if (vejM[4]) seaTid += parseInt(vejM[4], 10);
+  }
+  add(A, 'tid', 'Transporttid', seaTid + ' dage (længste)', seaM[7] + ' - ' + seaM[8] + ' dage' + (vejM && vejM[4] ? ' + ' + vejM[4] + ' dag vejtransport' : ''), { dage: seaTid });
+  const fyM = /fyldningsgrad\s*(\d{1,3}(?:,\d+)?)\s*%/i.exec(fl.slice(seaM.index, seaM.index + seaM[0].length + 200));
+  if (fyM) add(A, 'fyldningsgrad', 'Fyldningsgrad', fmt(num(fyM[1]), 0) + ' %', fyM[0], { pct: num(fyM[1]) });
+
+  const afsnit = [];
+  if (fler) {
+    const railNavn = rens(railM[1]);
+    const railVal = valuta(railM[3]);
+    add(2, 'mode', 'Transportform', 'Banefragt', railNavn, { mode: 'bane' });
+    add(2, 'fastFragt', 'Jernbane pr. container', fmt(num(railM[2])) + ' ' + railVal, railM[2] + ' ' + railM[3] + ' pr. container', { sats: num(railM[2]), valuta: railVal, prContainer: true });
+    const vejNavn = (railM[5].charAt(0).toUpperCase() + railM[5].slice(1) + ' ' + railM[6].trim()).trim();
+    add(2, 'linje', vejNavn, fmt(num(railM[4])) + ' DKK pr. container', '+ ' + railM[4] + ' kr. ' + railM[5] + railM[6], { navn: vejNavn, type: 'fast', valuta: 'DKK', sats: num(railM[4]) });
+    add(2, 'tid', 'Transporttid', railM[8] + ' dage (længste)', railM[7] + ' - ' + railM[8] + ' dage', { dage: parseInt(railM[8], 10) });
+    const brugt = /ikke\s+anvendt|tilbud/i.test(railM[0]) ? ' (tilbud, ikke brugt i dag)' : '';
+    afsnit.push({ nr: 1, navn: 'Mulighed 1', beskrivelse: seaNavn + (vejM ? ' + vejtransport til lageret' : '') + ' (nuværende løsning)', prosa: (seaM[0] + (vejM ? ' … ' + vejM[0] : '')).trim() });
+    afsnit.push({ nr: 2, navn: 'Mulighed 2', beskrivelse: railNavn + brugt, prosa: railM[0].trim() });
+  }
+  markerKonflikter(F);
+  return { fund: F, afsnit: afsnit };
+}
+
+// Står der ingen valutakurs i det valgte bilag, men et andet sted i samme fil, foreslås den,
+// markeret så brugeren selv tjekker, at den også gælder her (fx kursen fra et andet bilag).
+function kursFraHeleFilen(res, fuld) {
+  if (!fuld) return;
+  const koder = Array.from(new Set(res.fund.filter(x => x.data && x.data.valuta && x.data.valuta !== 'DKK').map(x => x.data.valuta)));
+  koder.forEach(kode => {
+    if (res.fund.some(x => x.type === 'kurs' && x.data.valuta === kode)) return;
+    const m = new RegExp('1\\s*' + kode + '\\s*=\\s*(\\d+(?:[.,]\\d+)?)\\s*(?:kr|DKK)', 'i').exec(fuld);
+    if (!m) return;
+    const v = num(m[1]);
+    if (!(v > 0 && v < 100)) return;
+    res.fund.push({ id: uid(), valgt: true, usikker: true, pos: -1, afsnit: 0, type: 'kurs', label: 'Valutakurs 1 ' + kode + ' (fra en anden del af filen)', vaerdi: fmt(v) + ' DKK',
+      kilde: 'står ikke i dette bilag, men andetsteds i filen: «' + m[0] + '». Tjek at kursen også gælder her', data: { valuta: kode, kurs: v } });
+  });
+}
+
 function findVaerdier(tekst) {
   const t = normaliserTaltekst(tekst.replace(/ /g, ' ').replace(/[ \t]+/g, ' '));
+  const tabel = findTransportTabel(t);
+  if (tabel) return tabel;
   const f = [];
   const set = new Set();
   const afsnit = findAfsnit(t);
@@ -4106,7 +4210,7 @@ function navnFor(s) {
 }
 
 const FUND_IKON = { situation: '🧭', faktor: '📐', ldmFaktor: '🚛', ldmFragt: '🚛', vaegtPrKolli: '⚖️', antalKolli: '📦', virksomhed: '🏢', incoterm: '📜', kolli: '📦', vaegt: '⚖️', tiers: '📊', minFragt: '📊', linje: '💰', wmFragt: '🚢',
-  fastFragt: '🚢', kurs: '💱', vareVaerdi: '🏷️', vareVaerdiPrKolli: '🏷️', volumen: '📐', tid: '⏱️' };
+  fastFragt: '🚢', kurs: '💱', vareVaerdi: '🏷️', vareVaerdiPrKolli: '🏷️', volumen: '📐', tid: '⏱️', antalForsendelser: '🔁', fyldningsgrad: '📦', mode: '🚆' };
 
 
 // Hvordan skal casen laeses? Genkendelsen kan tage fejl paa en ukendt case,
@@ -4134,10 +4238,12 @@ function tegnTjekliste() {
   if (!boks) return;
   if (!fund.length) { boks.innerHTML = ''; return; }
   const har = t => fund.some(f => f.type === t);
+  // en fast pris pr. container afhænger ikke af godsets vægt eller rumfang
+  const prContainer = fund.some(f => f.type === 'fastFragt' && f.data && f.data.prContainer);
   const punkter = [
-    { navn: 'Rumfang eller mål på kolli', ok: har('kolli') || har('volumen') || har('maengde') || har('container'),
+    { navn: 'Rumfang eller mål på kolli', ok: har('kolli') || har('volumen') || har('maengde') || har('container') || prContainer,
       note: 'Uden rumfang kan volumenvægten ikke kontrolleres.' },
-    { navn: 'Vægt', ok: har('vaegt') || har('vaegtPrKolli') || fund.some(f => f.type === 'kolli' && f.data && num(f.data.vaegt) > 0), note: 'Uden vægt hviler den fragtpligtige vægt alene på rumfanget, og gebyrer pr. 100 kg bliver 0.' },
+    { navn: 'Vægt', ok: har('vaegt') || har('vaegtPrKolli') || prContainer || fund.some(f => f.type === 'kolli' && f.data && num(f.data.vaegt) > 0), note: 'Uden vægt hviler den fragtpligtige vægt alene på rumfanget, og gebyrer pr. 100 kg bliver 0.' },
     { navn: 'Grundfragt', ok: har('tiers') || har('wmFragt') || har('fastFragt'),
       note: 'Selve fragtprisen er ikke fundet. Skriv den ind under punkt D.' },
     { navn: 'Valutakurs', ok: har('kurs') || !fund.some(f => f.data && f.data.valuta && f.data.valuta !== 'DKK'),
@@ -4304,6 +4410,11 @@ function byggStateFraFund(valgte, navn, grund) {
 
   const vk = valgte.find(f => f.type === 'virksomhed');
   if (vk) { s.virksomhed = vk.data.navn; s.virksomhedKandidater = vk.data.kandidater || []; }
+
+  const afF = valgte.find(f => f.type === 'antalForsendelser');
+  if (afF) s.antalForsendelser = afF.data.antal;
+  const fyF = valgte.find(f => f.type === 'fyldningsgrad');
+  if (fyF) s.fyldningsgrad = fyF.data.pct;
 
   const md = valgte.find(f => f.type === 'mode');
   if (md && MODES[md.data.mode]) { s.mode = md.data.mode; s.faktor = MODES[md.data.mode].faktor; s.co2Faktor = MODES[md.data.mode].co2; }
