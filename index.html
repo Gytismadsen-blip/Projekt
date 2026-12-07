@@ -1555,13 +1555,14 @@ function lavLadplan(s) {
     let tvaers = Math.max(l, b), langs = Math.min(l, b);
     if (tvaers > W + 1e-9) { tvaers = Math.min(l, b); langs = Math.max(l, b); }
     const farve = LADPLAN_FARVER[linjer.length % LADPLAN_FARVER.length];
-    const info = { nr: i + 1, antal: a, l: num(k.l), b: num(k.b), st: st, pladser: pladser, farve: farve, forBred: tvaers > W + 1e-9 };
+    const info = { nr: i + 1, antal: a, l: num(k.l), b: num(k.b), h: num(k.h), st: st, pladser: pladser, farve: farve, forBred: tvaers > W + 1e-9, tvaers: tvaers, langs: langs, egenLaengde: 0, iHul: 0, prRaekke: Math.max(1, Math.floor((W + 1e-9) / tvaers)) };
     linjer.push(info);
     let rest = pladser;
     while (rest > 0) {
       // læg i en eksisterende række, hvis der er bredde nok, og rækken er dyb nok
       let r = raekker.find(x => W - x.brugt >= tvaers - 1e-9 && x.dybde >= langs - 1e-9);
-      if (!r) { r = { x0: fremad, dybde: langs, brugt: 0 }; raekker.push(r); fremad += langs; }
+      if (!r) { r = { x0: fremad, dybde: langs, brugt: 0, linje: info.nr }; raekker.push(r); fremad += langs; info.egenLaengde += langs; }
+      else if (r.linje !== info.nr) info.iHul++;
       const kolliHer = Math.min(st, a - (pladser - rest) * st);
       brikker.push({ x: r.x0, y: r.brugt, w: langs, h: tvaers, farve: farve, stak: kolliHer, linje: info.nr });
       r.brugt += tvaers;
@@ -1569,6 +1570,43 @@ function lavLadplan(s) {
     }
   });
   return { W: W, LT: LT, brikker: brikker, linjer: linjer, laengde: fremad };
+}
+
+// Kort forklaring af tegningen i almindelige ord, bygget af de samme tal som tegningen.
+function ladplanForklaring(P, r, s) {
+  const L = P.linjer;
+  if (!L.length) return '';
+  const cm = v => fmt(v, 0) + ' cm';
+  const m2 = v => fmt(v, 2) + ' m';
+  const totalKolli = L.reduce((a, x) => a + x.antal, 0);
+  const ledig = P.LT - P.laengde;
+  const over = P.laengde > P.LT + 1e-6;
+  const p = [];
+  p.push('<b>Hvad tegningen viser:</b> ' + fmt(totalKolli, 0) + ' kolli fordelt på ' + L.length + ' linje' + (L.length === 1 ? '' : 'r') +
+    ', læsset i én trailer på ' + fmt(P.LT, 1) + ' × ' + fmt(P.W, 2) + ' m. Traileren er set ovenfra. Fronten er til venstre og bagdøren til højre. Tallet på hver kasse er linjens nummer, og "×2" betyder 2 kolli oven på hinanden.');
+  const linjeTekst = L.map(x => {
+    let t = 'Linje ' + x.nr + ' (' + fmt(x.antal, 0) + ' stk. ' + cm(x.l) + ' × ' + cm(x.b) + '): ';
+    t += x.st === 1 ? 'kan ikke stables, så hvert kolli får sin egen plads. ' : 'står ' + x.st + ' i højden, så ' + fmt(x.antal, 0) + ' kolli kun bruger ' + x.pladser + ' plads' + (x.pladser === 1 ? '' : 'er') + '. ';
+    if (x.forBred) t += '<span class="text-red-300">Kolliet er bredere end traileren.</span> ';
+    t += x.prRaekke === 1 ? 'Der er kun plads til 1 på tværs af traileren' : 'Der kan stå ' + x.prRaekke + ' ved siden af hinanden på tværs';
+    if (x.egenLaengde > 0) t += ', og linjen fylder ' + m2(x.egenLaengde) + ' af længden';
+    if (x.iHul > 0) t += (x.egenLaengde > 0 ? '. ' : '. ') + x.iHul + ' plads' + (x.iHul === 1 ? '' : 'er') + ' står i et hul ved siden af en anden linje, så de fylder ikke ekstra længde';
+    if (x.h > 0 && num(s.lastHoejde) > 0 && x.st * x.h / 100 > num(s.lastHoejde) + 1e-9)
+      t += '. <span class="text-red-300">' + x.st + ' i højden er ' + m2(x.st * x.h / 100) + ', men lastrummet er kun ' + m2(num(s.lastHoejde)) + ' højt</span>';
+    return t + '.';
+  });
+  const stoerst = L.reduce((a, b) => b.egenLaengde > a.egenLaengde ? b : a);
+  p.push('<b>Sådan står godset:</b><ul class="list-disc pl-5 mt-1 space-y-0.5">' + linjeTekst.map(t => '<li>' + t + '</li>').join('') + '</ul>' +
+    'Linje ' + stoerst.nr + ' fylder mest' + (stoerst.st === 1 ? ', fordi den ikke kan stables.' : '.'));
+  p.push('<b>Plads:</b> godset fylder ' + m2(P.laengde) + ' af ' + fmt(P.LT, 1) + ' m. ' +
+    (over ? '<span class="text-red-300">Det er ' + m2(P.laengde - P.LT) + ' for meget, så der skal bruges mere end én trailer, eller godset skal læsses anderledes.</span>'
+          : 'Så er der ' + m2(ledig) + ' fri plads (' + fmt(P.LT, 1) + ' − ' + fmt(P.laengde, 2) + ' = ' + fmt(ledig, 2) + ').' +
+            (ledig >= 0.5 ? ' Den plads kan fx bruges til mere gods, returvarer eller andre ordrer på samme rute.' : '')));
+  if (r.ladmeter > 0) p.push('<b>Hvorfor ' + fmt(r.ladmeter, 2) + ' ldm og ikke ' + fmt(P.laengde, 2) + ' m?</b> ' + fmt(r.ladmeter, 2) +
+    ' ldm er arealmetoden. Her lægges al gulvplads sammen, som om der ingen huller var. I virkeligheden står kolli i rækker, og der bliver huller, så godset fylder ' + m2(P.laengde) + ' i praksis.');
+  p.push('<b>Det viser tegningen ikke:</b> hvem der får hvilke kolli, og i hvilken rækkefølge traileren stopper. Skal godset til flere modtagere, læsses det sidste stop først, så det står ved fronten. Tegningen er et forslag fra appen, ikke sådan virksomheden læsser i dag, medmindre casen siger det.');
+  return '<div class="mt-3 rounded-lg bg-[#0f1a2a] border border-[#1e3a5f] p-3 text-xs text-slate-300 space-y-2"><div class="font-semibold text-sm text-blue-200">Kort forklaring</div>' +
+    p.map(x => '<div>' + x + '</div>').join('') + '</div>';
 }
 
 function tegnLadplan(r, s) {
@@ -1620,7 +1658,8 @@ function tegnLadplan(r, s) {
     '<span class="text-xs text-slate-400">Fyldt: <b class="text-slate-200">' + fmt(Math.min(100, P.laengde / P.LT * 100), 0) + ' %</b></span></div>' +
     '<div class="scroll">' + svg + '</div>' +
     '<div class="grid gap-1 text-xs text-slate-300 mt-2">' + legende + '</div>' +
-    '<div class="text-[11px] text-slate-500 mt-2">Arealmetoden lægger al gulvplads sammen, som om den kunne udnyttes helt. I praksis står kolli i rækker, og der bliver huller, så godset kan række lidt længere. ' +
+    ladplanForklaring(P, r, s) +
+    '<div class="text-[11px] text-slate-500 mt-2">' +
     'Tegningen lægger kolli på tværs i rækker og bruger resten af en række til næste linje. Det er et forslag til læsning, ikke en garanti.' +
     (over ? ' <span class="text-red-300">Godset kan ikke være i én trailer med denne læsning.</span>' : '') + '</div></div>';
 }
